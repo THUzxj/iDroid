@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sat, 12 Dec 2026 13:18:02 -0500
+Subject: [PATCH] kbase_kmod: map host-pointer imports on the GPU with KCPU
+ MAP_IMPORT
+
+kbase imports a user buffer (KBASE_IOCTL_MEM_IMPORT of type USER_BUFFER,
+VK_EXT_external_memory_host) without pinning its pages or entering them
+in the GPU's page tables: that happens when the region is acquired as an
+external resource. Nothing acquired it, so every GPU access to an
+imported host pointer was a translation fault (0xC3), which the CQS wait
+path never reports: the queue just never progressed. (STICKY_RESOURCE_MAP
+fails with EINVAL there, as the pages are not pinned yet.)
+
+On CSF, enqueue BASE_KCPU_COMMAND_TYPE_MAP_IMPORT on a KCPU queue of its
+own after the import, which pins the pages in the importing process's
+context and keeps the region mapped, and UNMAP_IMPORT before the region
+is freed. The queue is apart from the fence queue so an import is never
+queued behind a pending CQS wait. The command's info, the region's GPU
+address, is laid out in kbase_kmod.c as kbase's uAPI lays it out
+(base_kcpu_command_import_info), and mali_kbase_ioctl.h is left as it is.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 101 +++++++++++++++++++++++++++++
+ 1 file changed, 101 insertions(+)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index adadc77d2abe6751e569bd0217847c631db08601..feab3f5f12cdf5218df904e303f7160ae81463ba 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -210,6 +210,15 @@ struct kbase_kmod_dev {
+       int fence_fd;
+    } kcpu;
+ 
++   /* KCPU queue that maps user-buffer imports on the GPU (MAP_IMPORT /
++    * UNMAP_IMPORT), kept apart from the fence queue above so an import is
++    * never queued behind a pending CQS wait. */
++   struct {
++      simple_mtx_t lock;
++      base_kcpu_queue_id id;
++      bool valid;
++   } import_kcpu;
++
+    /* JM job-atom tracking table (JM only, see kbase_wait_atom() below). */
+    simple_mtx_t atoms_lock;
+    struct kbase_atom_slot atoms[KBASE_MAX_ATOMS];
+@@ -252,6 +261,10 @@ struct kbase_kmod_bo {
+     */
+    int dmabuf_fd;
+ 
++   /* A user-buffer import held mapped on the GPU by MAP_IMPORT, released
++    * with UNMAP_IMPORT before the region is freed. */
++   bool mapped_import;
++
+    /* Whether cpu_ptr was mapped by this BO and must be munmap()ed. */
+    bool owns_cpu_mapping;
+ 
+@@ -1404,6 +1417,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    kbase_dev->dma_heap_fd = -1;
+    kbase_dev->kcpu.fence_fd = -1;
+    simple_mtx_init(&kbase_dev->kcpu.lock, mtx_plain);
++   simple_mtx_init(&kbase_dev->import_kcpu.lock, mtx_plain);
+ 
+    if (is_csf && kbase_query_csif_info(fd, &kbase_dev->csif_info)) {
+       mesa_loge("kbase: failed to query the CSF global interface");
+@@ -1491,6 +1505,14 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(dev, struct kbase_kmod_dev, base);
+ 
++   if (kbase_dev->import_kcpu.valid) {
++      struct kbase_ioctl_kcpu_queue_delete delete = {
++         .id = kbase_dev->import_kcpu.id,
++      };
++      ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &delete);
++   }
++   simple_mtx_destroy(&kbase_dev->import_kcpu.lock);
++
+    simple_mtx_lock(&kbase_dev->kcpu.lock);
+    if (kbase_dev->kcpu.fence_fd >= 0)
+       close(kbase_dev->kcpu.fence_fd);
+@@ -1593,6 +1615,62 @@ to_kbase_mem_flags(uint32_t kmod_flags)
+ struct pan_kmod_bo *kbase_kmod_bo_import_host(struct pan_kmod_dev *dev,
+                                               void *host_ptr, uint64_t size);
+ 
++/* The info of a KCPU MAP_IMPORT, UNMAP_IMPORT or UNMAP_IMPORT_FORCE command:
++ * the imported region's GPU address. Its layout is that of kbase's uAPI
++ * (struct base_kcpu_command_import_info in Arm's mali_base_csf_kernel.h, a
++ * single u64 at the start of base_kcpu_command's info union), written here
++ * rather than added to mali_kbase_ioctl.h. */
++struct kbase_kmod_kcpu_import {
++   uint64_t handle;
++};
++
++/* Map (or unmap) an imported region on the GPU through the import KCPU queue.
++ * kbase leaves a user buffer's pages unpinned and out of the GPU page tables
++ * until the region is acquired as an external resource; on CSF, MAP_IMPORT
++ * pins the pages while enqueuing (in this process's context) and then holds
++ * the region mapped until UNMAP_IMPORT. */
++static bool
++kbase_import_kcpu_command(struct kbase_kmod_dev *kbase_dev, uint8_t type,
++                          uint64_t gpu_va)
++{
++   int fd = kbase_dev->base.fd;
++   bool ok = false;
++
++   simple_mtx_lock(&kbase_dev->import_kcpu.lock);
++   if (!kbase_dev->import_kcpu.valid) {
++      struct kbase_ioctl_kcpu_queue_new create = { 0 };
++      if (ioctl(fd, KBASE_IOCTL_KCPU_QUEUE_CREATE, &create)) {
++         mesa_loge("kbase: KCPU queue for imports not created: %s",
++                   strerror(errno));
++         goto out;
++      }
++      kbase_dev->import_kcpu.id = create.id;
++      kbase_dev->import_kcpu.valid = true;
++   }
++
++   struct kbase_kmod_kcpu_import import = { .handle = gpu_va };
++   struct base_kcpu_command command = { .type = type };
++   STATIC_ASSERT(sizeof(import) <= sizeof(command.info));
++   memcpy(&command.info, &import, sizeof(import));
++   struct kbase_ioctl_kcpu_queue_enqueue enqueue = {
++      .addr = (uintptr_t)&command,
++      .nr_commands = 1,
++      .id = kbase_dev->import_kcpu.id,
++   };
++   if (ioctl(fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enqueue)) {
++      mesa_loge("kbase: KCPU %s of 0x%" PRIx64 " failed: %s",
++                type == BASE_KCPU_COMMAND_TYPE_MAP_IMPORT ? "MAP_IMPORT"
++                                                          : "UNMAP_IMPORT",
++                gpu_va, strerror(errno));
++      goto out;
++   }
++   ok = true;
++
++out:
++   simple_mtx_unlock(&kbase_dev->import_kcpu.lock);
++   return ok;
++}
++
+ /* VK_EXT_external_memory_host: import user memory (e.g. Wine WoW64 memory
+  * below 4GiB) into the GPU with KBASE_IOCTL_MEM_IMPORT/USER_BUFFER. */
+ struct pan_kmod_bo *
+@@ -1654,6 +1732,24 @@ kbase_kmod_bo_import_host(struct pan_kmod_dev *dev, void *host_ptr,
+       kbase_bo->gpu_va = req.out.gpu_va;
+    }
+ 
++   /* Without this every GPU access to the buffer is a translation fault
++    * (see kbase_import_kcpu_command). */
++   if (kbase_dev->is_csf) {
++      if (!kbase_import_kcpu_command(kbase_dev,
++                                     BASE_KCPU_COMMAND_TYPE_MAP_IMPORT,
++                                     kbase_bo->gpu_va)) {
++         if (kbase_bo->gpu_mapping) {
++            munmap(kbase_bo->gpu_mapping, bo_size);
++         } else {
++            struct kbase_ioctl_mem_free free_req = { .gpu_addr = kbase_bo->gpu_va };
++            ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
++         }
++         pan_kmod_dev_free(dev, kbase_bo);
++         return NULL;
++      }
++      kbase_bo->mapped_import = true;
++   }
++
+    kbase_bo->cpu_ptr = host_ptr;
+    kbase_bo->owns_cpu_mapping = false;
+ 
+@@ -1912,6 +2008,11 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
+ 
+    pan_kmod_bo_cleanup(bo);
+ 
++   if (kbase_bo->mapped_import)
++      kbase_import_kcpu_command(container_of(bo->dev, struct kbase_kmod_dev, base),
++                                BASE_KCPU_COMMAND_TYPE_UNMAP_IMPORT,
++                                kbase_bo->gpu_va);
++
+    /* For SAME_VA regions, munmap() alone tears the whole region down
+     * (free-on-close); a MEM_FREE afterwards would hit a stale VA.  For
+     * zone regions (EXEC_VA), munmap() only drops the CPU mapping and the

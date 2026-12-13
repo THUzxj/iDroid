@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sat, 12 Dec 2026 14:04:02 -0500
+Subject: [PATCH] vulkan/android: ask for linear swapchain buffers where
+ gralloc reports no layout
+
+The fallback u_gralloc reports no modifier and the driver imports an ANB
+as linear, but a gralloc free to choose may lay the buffer out otherwise
+(Arm's picks AFBC for a GPU-rendered, composited buffer), so the driver's
+writes came out scrambled. Add CPU read usage under the fallback, which
+keeps such a gralloc to linear buffers.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ src/vulkan/runtime/vk_android.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 58d71b405ebe9018a0b57adc8556a9db83e30348..d13af7b19311dd81f1fd731c219808501fbc2011 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -444,6 +444,16 @@ setup_gralloc0_usage(VkFormat format, VkImageUsageFlags image_usage,
+    if (!gralloc_usage)
+       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
++   /* A buffer's layout reaches the driver only through a gralloc that reports
++    * it.  The fallback reports no modifier, and the driver imports the buffer
++    * as linear; a gralloc free to choose may lay it out otherwise (Arm's
++    * gralloc picks AFBC for a GPU-rendered, composited buffer), so the
++    * driver's writes come out scrambled.  CPU access keeps such a gralloc to
++    * linear buffers. */
++   struct u_gralloc *gralloc = vk_android_get_ugralloc();
++   if (!gralloc || u_gralloc_get_type(gralloc) == U_GRALLOC_TYPE_FALLBACK)
++      gralloc_usage |= GRALLOC_USAGE_SW_READ_RARELY;
++
+    *out_gralloc_usage = gralloc_usage;
+ 
+    return VK_SUCCESS;
+@@ -651,6 +661,8 @@ vk_common_GetSwapchainGrallocUsage2ANDROID(
+       *grallocProducerUsage |= GRALLOC1_PRODUCER_USAGE_GPU_RENDER_TARGET;
+    if (gralloc_usage & GRALLOC_USAGE_HW_TEXTURE)
+       *grallocConsumerUsage |= GRALLOC1_CONSUMER_USAGE_GPU_TEXTURE;
++   if (gralloc_usage & GRALLOC_USAGE_SW_READ_RARELY)
++      *grallocProducerUsage |= GRALLOC1_PRODUCER_USAGE_CPU_READ;
+ 
+    /* for front buffer rendering */
+    if (swapchainImageUsage & VK_SWAPCHAIN_IMAGE_USAGE_SHARED_BIT_ANDROID)

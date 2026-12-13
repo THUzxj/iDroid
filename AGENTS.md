@@ -33,7 +33,8 @@ emulation:
 - **License header on every new source file.** Put `SPDX-License-Identifier:` on line 1 (or
   line 2 after `#!`):
   - `GPL-3.0-or-later` everywhere by default.
-  - `GPL-2.0-or-later OR LGPL-3.0-or-later` under `gpu/patches/` and `gpu/bundle/compat/`.
+  - `GPL-2.0-or-later OR LGPL-3.0-or-later` under `gpu/patches/` and `gpu/bundle/compat/`,
+    but `MIT` under `gpu/patches/panvk/` (Mesa's; its patches change only MIT files).
   - `MIT` under `tools/fwprep/aea/`.
   - Code from another project (under a GPL-3.0-compatible license) keeps its copyright and
     license notice, and the commit states where it came from.

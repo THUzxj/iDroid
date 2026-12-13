@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sat, 12 Dec 2026 13:18:05 -0500
+Subject: [PATCH] panvk: host-pointer imports are not coherent on a GPU that
+ does not snoop
+
+vkGetMemoryHostPointerPropertiesEXT offered every host-visible type for
+a host pointer, the host-coherent uncached one among them, and the kbase
+import made a BO without WB_MMAP, whose flushes and invalidates
+pan_kmod_queue_bo_map_sync() skips. But the host's memory is CPU-cached
+and a USER_BUFFER import is not IO-coherent: on a Mali whose kbase runs
+COHERENCY_NONE (MediaTek's Mali-G610), the GPU read stale memory where
+the host had written, with nothing to flush it. metal2vulkan, seeing a
+coherent type, never flushed either; a compute kernel that read its loop
+bound from such memory ran on (the GPU's queue never progressed), and
+text drew with streaks.
+
+Offer a host pointer only the cached, non-coherent types where the
+device is not IO-coherent, and make the kbase host import WB_MMAP, so
+its flushes and invalidates reach the CPU's caches. Correct the comment
+on kbase's coherency mode (31 is COHERENCY_NONE, 0 ACE-Lite) and the
+timestamp coherency derived from it.
+
+Upstream-Status: Pending
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c        | 13 +++++++++----
+ src/panfrost/vulkan/panvk_device_memory.c | 15 ++++++++++++---
+ 2 files changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index feab3f5f12cdf5218df904e303f7160ae81463ba..e9b30f7614ee7a641882e510e221ad40ac8282f5 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -468,8 +468,8 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+       }
+    }
+ 
+-   /* Coherency: kbase raw coherency mode.
+-    * 0 = none, 1 = ACE-Lite, 2 = ACE.
++   /* Coherency: kbase raw coherency mode (COHERENCY_ACE_LITE 0, COHERENCY_ACE
++    * 1, COHERENCY_NONE 31; MediaTek's Mali-G610 runs at 31).
+     *
+     * In pan_kmod, is_io_coherent means explicit CPU cache maintenance can be
+     * skipped for WB_MMAP BOs. That is not true for this kbase backend: kbase
+@@ -482,7 +482,7 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+ 
+    /* Timestamp: expose if gpu_id is non-zero (safe assumption). */
+    props->gpu_can_query_timestamp = (props->gpu_id != 0);
+-   props->timestamp_device_coherent = (coherency_mode != 0);
++   props->timestamp_device_coherent = (coherency_mode <= 1);
+    /* The GPU cycle counter frequency is not exposed through the GPU props
+     * blob in the kbase uAPI.  It can be inferred at runtime by correlating
+     * KBASE_IOCTL_GET_CPU_GPU_TIMEINFO with OS monotonic time, but that
+@@ -1756,9 +1756,14 @@ kbase_kmod_bo_import_host(struct pan_kmod_dev *dev, void *host_ptr,
+    if (imp_logs++ < 20)
+       (void)0;
+ 
++   /* The caller's memory is mapped write-back cached and the import is not
++    * IO-coherent (USER_BUFFER imports carry no BASE_MEM_COHERENT_SYSTEM), so
++    * flushes and invalidates of the mapping must reach the CPU caches:
++    * WB_MMAP routes them through pan_kmod_queue_bo_map_sync(). */
+    uint32_t handle = p_atomic_inc_return(&kbase_dev->next_handle);
+    pan_kmod_bo_init(&kbase_bo->base, dev, NULL, bo_size,
+-                    PAN_KMOD_BO_FLAG_IMPORTED, handle);
++                    PAN_KMOD_BO_FLAG_IMPORTED | PAN_KMOD_BO_FLAG_WB_MMAP,
++                    handle);
+    return &kbase_bo->base;
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index c443644c1015921777034c27d6ff6d5c62e44013..5977a78303fea3189efeec83f8114d2deed61969 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -566,11 +566,20 @@ panvk_GetMemoryHostPointerPropertiesEXT(
+    panvk_GetPhysicalDeviceMemoryProperties2(
+       panvk_physical_device_to_handle(pdev), &props);
+ 
++   /* The host's memory is CPU-cached. Unless the GPU snoops the CPU caches,
++    * an import of it is coherent with the host only through explicit flushes
++    * and invalidates, so only the cached non-coherent types are offered. */
++   const bool io_coherent = pdev->kmod.dev->props.is_io_coherent;
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < props.memoryProperties.memoryTypeCount; i++) {
+-      if (props.memoryProperties.memoryTypes[i].propertyFlags &
+-          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+-         bits |= 1u << i;
++      VkMemoryPropertyFlags flags =
++         props.memoryProperties.memoryTypes[i].propertyFlags;
++      if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++         continue;
++      if (!io_coherent && (!(flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ||
++                           (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)))
++         continue;
++      bits |= 1u << i;
+    }
+    pMemoryHostPointerProperties->memoryTypeBits = bits;
+    return VK_SUCCESS;

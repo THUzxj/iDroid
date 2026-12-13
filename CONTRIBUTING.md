@@ -23,7 +23,8 @@ projects' work, under those projects' licenses:
 
 | Path | License |
 | --- | --- |
-| `gpu/patches/`, `gpu/bundle/compat/` | changes to reims-vgpu and metal2vulkan, and what their build uses: `GPL-2.0-or-later OR LGPL-3.0-or-later`, as theirs |
+| `gpu/patches/` (other than `panvk/`), `gpu/bundle/compat/` | changes to reims-vgpu and metal2vulkan, and what their build uses: `GPL-2.0-or-later OR LGPL-3.0-or-later`, as theirs |
+| `gpu/patches/panvk/` | changes to Mesa (PanVK and what it builds on): MIT, as Mesa's ([its license](https://docs.mesa3d.org/license.html)); a patch changes only files under MIT |
 | `tools/fwprep/aea/` | MIT, its authors' ([its LICENSE](tools/fwprep/aea/LICENSE)) |
 
 ## Sign-off (Developer Certificate of Origin)

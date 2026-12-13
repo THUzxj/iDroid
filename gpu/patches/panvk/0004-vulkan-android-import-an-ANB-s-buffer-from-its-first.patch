@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sat, 12 Dec 2026 13:17:24 -0500
+Subject: [PATCH] vulkan/android: import an ANB's buffer from its first fd that
+ seeks
+
+vk_android_import_anb_memory() imported data[0] of the native buffer's
+handle. MediaTek's gralloc puts an anon inode of its own there
+(anon_inode:gralloc_extra) and the dma-buf after it, so the swapchain's
+images failed to import. Take the first fd that answers lseek with a
+size, and data[0] where none does.
+
+Upstream-Status: Pending
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ src/vulkan/runtime/vk_android.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 1b9b98f477b284a8fcad77413a50243e58c53cf6..58d71b405ebe9018a0b57adc8556a9db83e30348 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -228,7 +228,17 @@ vk_android_import_anb_memory(struct vk_device *device,
+ {
+    assert(anb && anb->handle && anb->handle->numFds > 0);
+ 
++   /* Not every gralloc puts the buffer's dma-buf first: MediaTek's first fd
++    * is an anon inode of its own that does not seek. Take the first fd that
++    * has a size, and data[0] where none has. */
+    int dma_buf_fd = anb->handle->data[0];
++   for (int i = 0; i < anb->handle->numFds; i++) {
++      if (lseek(anb->handle->data[i], 0, SEEK_END) > 0) {
++         lseek(anb->handle->data[i], 0, SEEK_SET);
++         dma_buf_fd = anb->handle->data[i];
++         break;
++      }
++   }
+ 
+    /* Query image memory requirements for size and supported memory types */
+    VkMemoryRequirements mem_reqs;

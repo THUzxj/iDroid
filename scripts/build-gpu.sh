@@ -29,6 +29,15 @@
 #           libvulkan_freedreno.so built elsewhere, with TURNIP_NOTICES=FILE, its notices (the
 #           Mesa it was built from, and the copyright notices and terms of what is built into
 #           it), which LICENSES.txt carries in place of those this build collects.
+#   panvk   Mesa's PanVK over Arm's kbase kernel driver (the panvk source, a community fork),
+#           the driver the same shim loads in Turnip's place on a device with a Mali's kbase
+#           node, where the Mali's own driver is below the floor (the Mali-G610's r32p1:
+#           Vulkan 1.1): build/gpu/driver/libvulkan_panfrost.so and LICENSES-panvk.txt, beside
+#           the driver part's shim, which build-apk.sh packs. Needs what the driver part does,
+#           and for Mesa's tools that this machine runs while building (mesa_clc and the
+#           precompiler of the GPU's own shaders): LLVM and Clang with their development files,
+#           libclc and the SPIR-V LLVM translator (HOST_CC and HOST_CXX name the compilers
+#           for those tools; Clang's by default).
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 DIST=$GPU_OUT/dist
@@ -224,7 +233,8 @@ build_driver() {
             exit 1
         fi
         cp "$PANVK" "$D/libvulkan_panfrost.so"
-    else
+        rm -f "$D/LICENSES-panvk.txt"
+    elif [ ! -f "$D/LICENSES-panvk.txt" ]; then
         rm -f "$D/libvulkan_panfrost.so"
     fi
     {
@@ -251,8 +261,11 @@ build_driver() {
 # syscall note for a kernel interface header, which the note keeps out of the program it is used
 # in), and the terms of those that name none but carry their own (scripts/source-terms.py: MIT's
 # variants, and BSD's for xxHash and Berkeley SoftFloat).
-turnip_notices() {
-    local B=$GPU_OUT/mesa/build L=$GPU_SRC/mesa/licenses
+turnip_notices() { mesa_notices "$GPU_OUT/mesa/build" "$GPU_SRC/mesa"; }
+
+# mesa_notices BUILD SRC: as turnip_notices, of the Mesa in SRC built in BUILD.
+mesa_notices() {
+    local B=$1 L=$2/licenses
     local files
     files=$( (cd "$B" && ninja -t deps) | awk '/^    /{print $1}' | sort -u | grep -v -e "^$NDK" -e '^/usr/')
     echo "-- The copyright notices of the sources built into it:"
@@ -265,7 +278,7 @@ turnip_notices() {
     echo
     for text in MIT Apache-2.0 GPL-2.0-only exceptions/Linux-Syscall-Note; do
         if [ ! -f "$L/$text" ]; then
-            echo "turnip_notices: Mesa has no $L/$text" >&2
+            echo "mesa_notices: Mesa has no $L/$text" >&2
             exit 1
         fi
         echo "-- $text"; cat "$L/$text"; echo
@@ -286,6 +299,24 @@ turnip_notices() {
 build_turnip() {
     local M=$GPU_OUT/mesa
     mkdir -p "$M"
+    cross_file "$M"
+    [ -f "$M/build/build.ninja" ] || rm -rf "$M/build"
+    [ -d "$M/build" ] || logged "$M/setup.log" meson setup "$M/build" "$GPU_SRC/mesa" \
+        --cross-file "$M/cross.txt" -Dbuildtype=release -Db_ndebug=true -Dplatforms=android \
+        -Dplatform-sdk-version=33 -Dandroid-stub=true -Dandroid-libbacktrace=disabled \
+        -Dgallium-drivers= -Dvideo-codecs= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
+        -Degl=disabled -Dzstd=disabled -Dandroid-strict=false
+    # Setup is skipped for a build directory that exists, and one from before this option was
+    # added still has the filter: set the option there too.
+    logged "$M/configure.log" meson configure "$M/build" -Dandroid-strict=false
+    logged "$M/ninja.log" ninja -C "$M/build" src/freedreno/vulkan/libvulkan_freedreno.so
+    "$NDK_BIN/llvm-strip" -o "$1/libvulkan_freedreno.so" "$M/build/src/freedreno/vulkan/libvulkan_freedreno.so"
+}
+
+# cross_file DIR: DIR/cross.txt, Meson's description of the NDK's compilers for Android arm64,
+# with no pkg-config of this machine's.
+cross_file() {
+    local M=$1
     cat > "$M/cross.txt" <<CROSS
 [binaries]
 ar = '$NDK_BIN/llvm-ar'
@@ -302,17 +333,45 @@ cpu_family = 'aarch64'
 cpu = 'armv8'
 endian = 'little'
 CROSS
-    [ -f "$M/build/build.ninja" ] || rm -rf "$M/build"
-    [ -d "$M/build" ] || logged "$M/setup.log" meson setup "$M/build" "$GPU_SRC/mesa" \
-        --cross-file "$M/cross.txt" -Dbuildtype=release -Db_ndebug=true -Dplatforms=android \
+}
+
+# PanVK, Mesa's Vulkan driver for the Mali, over kbase, Arm's kernel driver, the one Android
+# kernels have (the panvk source: a community fork of Mesa that adds the kbase backend, with
+# gpu/patches/panvk). Mesa's tools that run while building, mesa_clc and the precompiler of the
+# Mali's own shaders, are built first for this machine (host/) from the same source; the driver
+# then, for the CSF Malis (v10 and later; panfrost-kmds also takes panthor, whose helpers the CSF
+# code links). As Turnip, -Dandroid-strict=false: gpu-host alone loads it.
+build_panvk() {
+    local P=$GPU_OUT/panvk D=$GPU_OUT/driver S=$GPU_SRC/panvk
+    mkdir -p "$P" "$D"
+    [ -f "$P/host/build.ninja" ] || rm -rf "$P/host"
+    # Clang: Mesa's probe of SPIRV-Tools fails under GCC.
+    [ -d "$P/host" ] || CC=${HOST_CC:-clang} CXX=${HOST_CXX:-clang++} \
+        logged "$P/host-setup.log" meson setup "$P/host" "$S" \
+        -Dbuildtype=release -Dprefix="$P/tools" -Dbuild-tests=false -Denable-glcpp-tests=false \
+        -Dgallium-drivers= -Dvulkan-drivers= -Dvideo-codecs= -Dplatforms= -Dglx=disabled \
+        -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+        -Dllvm=enabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true -Dprecomp-compiler=enabled \
+        -Dinstall-precomp-compiler=true -Dtools=panfrost
+    logged "$P/host-ninja.log" ninja -C "$P/host" install
+    cross_file "$P"
+    [ -f "$P/build/build.ninja" ] || rm -rf "$P/build"
+    [ -d "$P/build" ] || PATH="$P/tools/bin:$PATH" logged "$P/setup.log" meson setup "$P/build" "$S" \
+        --cross-file "$P/cross.txt" -Dbuildtype=release -Db_ndebug=true -Dplatforms=android \
         -Dplatform-sdk-version=33 -Dandroid-stub=true -Dandroid-libbacktrace=disabled \
-        -Dgallium-drivers= -Dvideo-codecs= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
-        -Degl=disabled -Dzstd=disabled -Dandroid-strict=false
-    # Setup is skipped for a build directory that exists, and one from before this option was
-    # added still has the filter: set the option there too.
-    logged "$M/configure.log" meson configure "$M/build" -Dandroid-strict=false
-    logged "$M/ninja.log" ninja -C "$M/build" src/freedreno/vulkan/libvulkan_freedreno.so
-    "$NDK_BIN/llvm-strip" -o "$1/libvulkan_freedreno.so" "$M/build/src/freedreno/vulkan/libvulkan_freedreno.so"
+        -Dgallium-drivers= -Dvideo-codecs= -Dvulkan-drivers=panfrost -Dpanfrost-kmds=kbase,panthor \
+        -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dopengl=false -Dgles1=disabled \
+        -Dgles2=disabled -Dllvm=disabled -Dzstd=disabled -Dandroid-strict=false \
+        -Dmesa-clc=system -Dprecomp-compiler=system -Dbuild-tests=false -Dvalgrind=disabled \
+        -Dperfetto=false -Dallow-fallback-for=libdrm -Dlibdrm:default_library=static
+    PATH="$P/tools/bin:$PATH" logged "$P/ninja.log" ninja -C "$P/build" src/panfrost/vulkan/libvulkan_panfrost.so
+    "$NDK_BIN/llvm-strip" -o "$D/libvulkan_panfrost.so" "$P/build/src/panfrost/vulkan/libvulkan_panfrost.so"
+    {
+        echo "== Mesa $(cat "$S/VERSION" 2>/dev/null) with PanVK on kbase ($(git -C "$S" rev-parse --short refs/idroid/base 2>/dev/null) of $(grep '^panvk ' "$REPO/gpu/sources.lock" | cut -d' ' -f2), with gpu/patches/panvk; libvulkan_panfrost.so)"
+        cat "$S/docs/license.rst"; echo
+        mesa_notices "$P/build" "$S"
+    } > "$D/LICENSES-panvk.txt"
+    echo "built $D/libvulkan_panfrost.so"
 }
 
 [ $# -gt 0 ] || set -- lib bundle host
@@ -324,7 +383,8 @@ for part in "$@"; do
         record) build_record ;;
         driver) build_driver ;;
         shim) build_shim ;;
-        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, driver, shim)" >&2; exit 2 ;;
+        panvk) build_panvk ;;
+        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, driver, shim, panvk)" >&2; exit 2 ;;
     esac
 done
 

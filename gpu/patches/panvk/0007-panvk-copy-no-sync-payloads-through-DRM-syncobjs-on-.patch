@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sat, 12 Dec 2026 14:04:01 -0500
+Subject: [PATCH] panvk: copy no sync payloads through DRM syncobjs on kbase
+
+A kbase device has no DRM syncobjs: its syncs are CPU ones. With
+vk_drm_syncobj_copy_payloads set, vkQueueSignalReleaseImageANDROID failed
+with VK_ERROR_UNKNOWN on every present, and the Android loader dropped
+each swapchain image. Leave the hook unset on kbase so the runtime
+signals the ANB semaphore through a submit.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ src/panfrost/vulkan/panvk_vX_device.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index e0dc58b966fb0289f7d74059b65c49573465838d..216d160e9d60a8c2d00f4dd4cec0905164c2aa85 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -463,7 +463,15 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    device->vk.shader_ops = &panvk_per_arch(device_shader_ops);
+    device->vk.check_status = panvk_device_check_status;
+    device->vk.get_timestamp = panvk_device_get_timestamp;
+-   device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++   /* Copying payloads works on DRM syncobjs, which a kbase device has none
++    * of: its syncs are CPU ones (kbase_cpu_sync_type). Without the hook the
++    * runtime signals through a submit instead (e.g. in
++    * vkQueueSignalReleaseImageANDROID, whose every present failed before). */
++   device->vk.copy_sync_payloads =
++#ifdef HAVE_PAN_KMOD_KBASE
++      physical_device->kbase_node_path[0] ? NULL :
++#endif
++      vk_drm_syncobj_copy_payloads;
+ 
+    device->kmod.allocator = (struct pan_kmod_allocator){
+       .zalloc = panvk_kmod_zalloc,

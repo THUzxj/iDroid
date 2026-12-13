@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sat, 12 Dec 2026 13:17:07 -0500
+Subject: [PATCH] panvk: report shaderOutputLayer on v10 and later
+
+A vertex shader's Layer output is supported from v10, as upstream PanVK
+reports it; metal2vulkan's floor requires the feature.
+
+Upstream-Status: Pending
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 0857388ef1cbb4a0e8ce0f677ab978c7b55730ca..d1601e210eb52d81576608e7789a9f88923016c0 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -453,7 +453,7 @@ panvk_per_arch(get_physical_device_features)(
+       .vulkanMemoryModelDeviceScope = true,
+       .vulkanMemoryModelAvailabilityVisibilityChains = true,
+       .shaderOutputViewportIndex = false,
+-      .shaderOutputLayer = false,
++      .shaderOutputLayer = PAN_ARCH >= 10,
+       .subgroupBroadcastDynamicId = true,
+ 
+       /* Vulkan 1.3 */

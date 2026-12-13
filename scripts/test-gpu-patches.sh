@@ -6,7 +6,8 @@
 #   series    the patches apply to the pinned commits in working copies of this check's own
 #             (build/gpu-patches, cloned where missing), and read as scripts/gpu-sources.sh
 #             save would write them: a patch edited by hand, or left behind by a save not
-#             committed, fails here
+#             committed, fails here. PanVK's series (Mesa's) is checked so too, and not
+#             compiled: its build is a cross build of Mesa (scripts/build-gpu.sh panvk)
 #   commits   each commit of the two series compiles by itself, tests included (cargo check):
 #             metal2vulkan's translator and runtime, and reims-vgpu's Vulkan and graphics
 #             crates, the ones a Linux host builds with no window system and no NDK. A
@@ -27,11 +28,11 @@ series() {
     mkdir -p "$SRC"
     # Twice: the first clones or brings a kept copy up to the patches, the second says whether
     # what is there now reads as them.
-    sources reims-vgpu metal2vulkan
-    sources reims-vgpu metal2vulkan
+    sources reims-vgpu metal2vulkan panvk
+    sources reims-vgpu metal2vulkan panvk
     # And a save changes no file: what is committed is what the commits give, byte for byte
     # but for a hunk's function name, which a save leaves as it was written.
-    sources save reims-vgpu metal2vulkan
+    sources save reims-vgpu metal2vulkan panvk
     if [ -n "$(git -C "$REPO" status --porcelain -- gpu/patches)" ]; then
         echo "test-gpu-patches.sh: a save changes gpu/patches:" >&2
         git -C "$REPO" status --short -- gpu/patches >&2

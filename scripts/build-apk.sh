@@ -89,7 +89,9 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
   fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
     lib/arm64-v8a/libreims_vgpu_compile.so $GPU_ASSETS)
-  # The Vulkan adapter works with the system driver even in builds without Mesa.
+  # The Vulkan adapter works with the system driver even in builds without Mesa; Turnip and PanVK
+  # (scripts/build-gpu.sh driver and panvk) are what the host takes where the device's own driver
+  # is below the floor (app/src/.../Gpu.java).
   if [ -f build/gpu/driver/libidroid_vulkan.so ]; then
     cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"
     DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
@@ -130,10 +132,24 @@ if command -v go >/dev/null; then
 else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
 fi
-# Both the standalone shim and a full driver build carry license notices.
+# Both the standalone shim and a full driver build carry license notices (LICENSES.txt), and
+# PanVK its own: LICENSES-panvk.txt where scripts/build-gpu.sh panvk built it, or a section of
+# LICENSES.txt where it was passed in built elsewhere (PANVK=). No package goes without them.
 if [ -f "$O/lib/arm64-v8a/libidroid_vulkan.so" ]; then
   mkdir -p "$O/assets"
+  if [ ! -s build/gpu/driver/LICENSES.txt ]; then
+    echo "build-apk.sh: build/gpu/driver has no LICENSES.txt: build it again (scripts/build-gpu.sh driver)" >&2
+    exit 1
+  fi
   cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
+  if [ -f "$O/lib/arm64-v8a/libvulkan_panfrost.so" ]; then
+    if [ -s build/gpu/driver/LICENSES-panvk.txt ]; then
+      cat build/gpu/driver/LICENSES-panvk.txt >> "$O/assets/NOTICES.txt"
+    elif ! grep -q '^== PanVK ' build/gpu/driver/LICENSES.txt; then
+      echo "build-apk.sh: libvulkan_panfrost.so without its notices (LICENSES-panvk.txt): build it again (scripts/build-gpu.sh panvk)" >&2
+      exit 1
+    fi
+  fi
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
 fi
 if [ -f build/camera/ISP.mediacapture ]; then

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sat, 12 Dec 2026 13:17:11 -0500
+Subject: [PATCH] panfrost/kmod: import a dma-buf whose exporter does not seek
+
+pan_kmod_bo_import() refused a dma-buf that does not answer lseek with
+its size. The kbase backend's import takes the size from the kernel's
+answer, so a buffer from an exporter that does not seek (MediaTek's
+gralloc heaps) imports there.
+
+Upstream-Status: Pending
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ src/panfrost/lib/kmod/pan_kmod.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index 1e6ca23c83305ee169694297327f03b4580e2eab..c7aafc933bc3d4251b711e384d753a2b9b7d506e 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -199,11 +199,12 @@ pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+    simple_mtx_lock(&dev->handle_to_bo.lock);
+ 
+    if (dev->ops->bo_import_fd) {
++      /* The backend that imports by fd (kbase) takes the size from the
++       * kernel's import, not from here: a dma-buf whose exporter does not
++       * answer lseek (some vendors' gralloc heaps) still imports. */
+       size_t size = lseek(fd, 0, SEEK_END);
+-      if (size == 0 || size == (size_t)-1) {
+-         mesa_loge("invalid dmabuf size");
+-         goto err_unlock;
+-      }
++      if (size == (size_t)-1)
++         size = 0;
+ 
+       bo = dev->ops->bo_import_fd(dev, fd, size);
+       if (!bo)

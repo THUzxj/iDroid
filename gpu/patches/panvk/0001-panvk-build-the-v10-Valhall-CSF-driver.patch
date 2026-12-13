@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sat, 12 Dec 2026 13:17:04 -0500
+Subject: [PATCH] panvk: build the v10 (Valhall CSF) driver
+
+The fork builds only the JM archs (6, 7, 9). The Mali-G610 and the other
+v10 GPUs are CSF, which this fork's kbase backend drives: build their
+per-arch driver and dispatch to it.
+
+The device init accepts v12 and v13 as well, which this build has no
+driver for and whose dispatch would reach UNREACHABLE: decline an arch
+that is not built (VK_ERROR_INCOMPATIBLE_DRIVER), so a newer Mali falls
+back instead of crashing the probe.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ src/panfrost/vulkan/meson.build             |  2 +-
+ src/panfrost/vulkan/panvk_macros.h          | 14 ++++++++++++++
+ src/panfrost/vulkan/panvk_physical_device.c | 18 ++++++++++++++++++
+ 3 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index 733b23208c384fe5146cd9497bb5205165cb1564..d0be99157a4e3256017a59eb0188e83031bc9f0d 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -146,7 +146,7 @@ common_per_arch_files = [
+ # (arch=9, JM/kbase) and the CSF archs (10, 12, 13, 14) pull in
+ # panthor_kmod.c, which needs Android libsync (sync_wait/sync_merge)
+ # that isn't available in this toolchain/stub set.
+-foreach arch : [6, 7, 9]
++foreach arch : [6, 7, 9, 10]
+   per_arch_files = common_per_arch_files
+   inc_panvk_per_arch = []
+ 
+diff --git a/src/panfrost/vulkan/panvk_macros.h b/src/panfrost/vulkan/panvk_macros.h
+index b8f9c6bc396ea87639d0c58818a3065c5657cf4b..f1e12b1117dabdcbb7a5420b2022d449ecb939fa 100644
+--- a/src/panfrost/vulkan/panvk_macros.h
++++ b/src/panfrost/vulkan/panvk_macros.h
+@@ -43,6 +43,14 @@ panvk_catch_indirect_alloc_failure(VkResult error)
+ 
+ #define panvk_arch_name(name, version) panvk_##version##_##name
+ 
++/* The archs this build has a driver for: the cases of panvk_arch_dispatch
++ * below, which reaches UNREACHABLE on any other. Keep the two in step. */
++static inline bool
++panvk_arch_is_built(unsigned arch)
++{
++   return arch == 6 || arch == 7 || arch == 9 || arch == 10;
++}
++
+ #define panvk_arch_dispatch(arch, name, ...)                                   \
+    do {                                                                        \
+       switch (arch) {                                                          \
+@@ -55,6 +63,9 @@ panvk_catch_indirect_alloc_failure(VkResult error)
+       case 9:                                                                  \
+          panvk_arch_name(name, v9)(__VA_ARGS__);                               \
+          break;                                                                \
++      case 10:                                                                  \
++         panvk_arch_name(name, v10)(__VA_ARGS__);                               \
++         break;                                                                \
+       default:                                                                 \
+          UNREACHABLE("Unsupported architecture");                              \
+       }                                                                        \
+@@ -72,6 +83,9 @@ panvk_catch_indirect_alloc_failure(VkResult error)
+       case 9:                                                                  \
+          ret = panvk_arch_name(name, v9)(__VA_ARGS__);                         \
+          break;                                                                \
++      case 10:                                                                  \
++         ret = panvk_arch_name(name, v10)(__VA_ARGS__);                         \
++         break;                                                                \
+       default:                                                                 \
+          UNREACHABLE("Unsupported architecture");                              \
+       }                                                                        \
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 7792ea2d74ffb231e24f565b3892912c517f5625..4240a0fb5ce8a0752f649d7a3dad842c2b6f3d2f 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -1165,6 +1165,15 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
++   /* An arch this build has no driver for would reach UNREACHABLE in
++    * panvk_arch_dispatch: decline the device, so the loader moves on. */
++   if (!panvk_arch_is_built(arch)) {
++      result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
++                            "%s (v%d) is not in this build",
++                            device->model->name, arch);
++      goto fail;
++   }
++
+    switch (arch) {
+    case 6:
+    case 7:
+@@ -1303,6 +1312,15 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
+    if (result != VK_SUCCESS)
+       goto fail_kbase;
+ 
++   /* An arch this build has no driver for would reach UNREACHABLE in
++    * panvk_arch_dispatch: decline the device, so the loader moves on. */
++   if (!panvk_arch_is_built(arch)) {
++      result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
++                            "%s (v%d) is not in this build",
++                            device->model->name, arch);
++      goto fail_kbase;
++   }
++
+    switch (arch) {
+    case 6:
+    case 7:
