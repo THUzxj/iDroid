@@ -1,0 +1,695 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sat, 12 Dec 2026 14:30:21 -0500
+Subject: [PATCH] Render two samples at four where the device has no two
+
+Mali v10 (Valhall: the Mali-G610 under PanVK) has no 2x sample pattern:
+its framebuffers list 1, 4 and 8 samples, so a device asked for
+sampleCount 2 answered false, and Metal-only code that renders at two
+(the default Mercury wallpaper poster among it) failed its setup and drew
+nothing.
+
+DeviceProfile::vulkan_sample_count maps a count of two to four where the
+color, depth and stencil framebuffer counts all lack two and all list
+four; the device then reports two as supported, and textures, attachment
+views, no-attachment passes and pipelines use four. The substitution is
+recorded as PrecisionNote::SubstitutedSampleCount
+(metal2vulkan-degrade-substituted-sample-count): coverage of a primitive
+is computed at four positions and resolves average four samples, so
+edges differ in their antialiasing from Metal's two.
+
+What reads the sample count or positions refuses the substitution with
+RasterSampleCount: sample_id, sample_mask in or out, a coverage loop,
+interpolation at a sample, a varying sampled per sample, and a pipeline
+with private sample masks.
+
+A device now answers two samples where it did not, and its textures and
+pipelines of two are made at four: RUNTIME_VERSION and SEMANTICS_VERSION
+move, ARTIFACT_FORMAT_VERSION for the new note, and the runtime sources'
+hash with them. The public API gains DeviceProfile::vulkan_sample_count
+and PrecisionNote::SubstitutedSampleCount (both crates' enums): a
+consumer that matches PrecisionNote exhaustively needs the new arm.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ .../src/degradation.rs                        |  5 ++
+ crates/metal2vulkan-runtime/src/pass.rs       |  4 +-
+ crates/metal2vulkan-runtime/src/texture.rs    |  8 ++-
+ .../runtime-sources.sha256                    |  2 +-
+ .../src/observation_contract/comparison.rs    |  5 +-
+ .../observation_contract/comparison/tests.rs  |  5 ++
+ .../src/observation_contract/words.rs         |  1 +
+ crates/metal2vulkan/src/cache/codec.rs        |  1 +
+ crates/metal2vulkan/src/cache/mod.rs          |  6 +-
+ crates/metal2vulkan/src/device/metal.rs       | 19 +++--
+ crates/metal2vulkan/src/device/profile.rs     | 19 +++++
+ .../metal2vulkan/src/device/tests/subgroup.rs | 32 ++++++---
+ crates/metal2vulkan/src/pipeline/artifact.rs  | 16 +++++
+ .../metal2vulkan/src/pipeline/compile/api.rs  |  9 +++
+ crates/metal2vulkan/src/pipeline/link.rs      | 12 +++-
+ .../src/pipeline/link/graphics.rs             | 69 ++++++++++++++++---
+ .../src/pipeline/link/tests/render.rs         | 68 ++++++++++++++++++
+ crates/metal2vulkan/tests/api_signatures.tsv  |  3 +
+ docs/REFUSALS.md                              |  4 +-
+ 19 files changed, 253 insertions(+), 35 deletions(-)
+
+diff --git a/crates/metal2vulkan-conformance/src/degradation.rs b/crates/metal2vulkan-conformance/src/degradation.rs
+index c52ffd018e10417384c8a56bd36f467b81e5acf9..83e31df8e180c4053c3658f8fbe9a47377c9c9e8 100644
+--- a/crates/metal2vulkan-conformance/src/degradation.rs
++++ b/crates/metal2vulkan-conformance/src/degradation.rs
+@@ -182,6 +182,8 @@ pub enum Degradation {
+     ExtendedRangeFetch,
+     /// [`PrecisionNote::UndefinedFetchInHelpers`].
+     UndefinedFetchInHelpers,
++    /// [`PrecisionNote::SubstitutedSampleCount`].
++    SubstitutedSampleCount,
+ }
+ 
+ impl Degradation {
+@@ -272,6 +274,7 @@ impl Degradation {
+         Degradation::PlaneSampleConversion,
+         Degradation::ExtendedRangeFetch,
+         Degradation::UndefinedFetchInHelpers,
++        Degradation::SubstitutedSampleCount,
+     ];
+ 
+     /// The kind's code, `metal2vulkan-degrade-<kind>`: its precision note's, which the translator
+@@ -370,6 +373,7 @@ impl Degradation {
+             Degradation::PlaneSampleConversion => PrecisionNote::PlaneSampleConversion,
+             Degradation::ExtendedRangeFetch => PrecisionNote::ExtendedRangeFetch,
+             Degradation::UndefinedFetchInHelpers => PrecisionNote::UndefinedFetchInHelpers,
++            Degradation::SubstitutedSampleCount => PrecisionNote::SubstitutedSampleCount,
+         }
+     }
+ 
+@@ -463,6 +467,7 @@ impl Degradation {
+             PrecisionNote::PlaneSampleConversion => Degradation::PlaneSampleConversion,
+             PrecisionNote::ExtendedRangeFetch => Degradation::ExtendedRangeFetch,
+             PrecisionNote::UndefinedFetchInHelpers => Degradation::UndefinedFetchInHelpers,
++            PrecisionNote::SubstitutedSampleCount => Degradation::SubstitutedSampleCount,
+         }
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index c76ad983aa993cf2c1d755a8c3e808bea7bbbb64..ed42fa767e0db4b1477380f4b7d496e8284566af 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1534,7 +1534,9 @@ impl Pass {
+             if (size.iter().zip(core.limits.max_framebuffer)).any(|(&side, max)| side > max) {
+                 return Err(gap(RenderPassKind::NoAttachment));
+             }
+-            pass.samples = vk::SampleCountFlags::from_raw(count);
++            pass.samples = vk::SampleCountFlags::from_raw(
++                (core.translator.profile()).vulkan_sample_count(count),
++            );
+             level = size;
+         }
+         for (axis, set) in [d.render_target_width, d.render_target_height]
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 9edb9ba257bf787df5c0a7b9b3d30ec31a98c667..beee9261726425263d07b96f80be24377eaf56a8 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4479,7 +4479,9 @@ fn form(
+         (false, false, true) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+         (false, false, false) => vk::ImageLayout::GENERAL,
+     };
+-    let samples = vk::SampleCountFlags::from_raw(d.sample_count);
++    // Two samples are held at four where the device renders them so
++    // (`DeviceProfile::vulkan_sample_count`).
++    let samples = vk::SampleCountFlags::from_raw(profile.vulkan_sample_count(d.sample_count));
+     // A sampled view selects one aspect: depth where the format has it, else stencil.
+     let view_aspect = if metal_aspects.contains(vk::ImageAspectFlags::DEPTH) {
+         vk::ImageAspectFlags::DEPTH
+@@ -7764,7 +7766,9 @@ pub(crate) trait TextureObject {
+             extent: [(d.width >> level).max(1), (d.height >> level).max(1)],
+             format,
+             word,
+-            samples: vk::SampleCountFlags::from_raw(d.sample_count),
++            samples: vk::SampleCountFlags::from_raw(
++                (self.object().core.translator.profile()).vulkan_sample_count(d.sample_count),
++            ),
+             linear: image.stand_ins.is_some(),
+             view_usage: usage.unwrap_or(image.made_usage),
+         })
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index d397370de7392ec8bd29002bd7683e1c228b6dc1..7fb889208c9355e17a90e0a5f39f13f1d7ba84ff 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-56cbbb844a047a114feeea8caef6f2a9ee97202fe9c498660bdcbe208cffd9c2
++6342954d580690c1522001a36ccb9fe98f059f3b38e0b194b073c5cd4bc9ffea
+diff --git a/crates/metal2vulkan-validation/src/observation_contract/comparison.rs b/crates/metal2vulkan-validation/src/observation_contract/comparison.rs
+index 18fca1e9f2244d092758441514df7c06331329c7..59e08f180a8cd2d5c37aa85205f9427e827c81d1 100644
+--- a/crates/metal2vulkan-validation/src/observation_contract/comparison.rs
++++ b/crates/metal2vulkan-validation/src/observation_contract/comparison.rs
+@@ -284,8 +284,8 @@ impl UlpTable {
+ ///   holds the draw's `half`, within half a code but at a NaN: a difference is a mismatch for
+ ///   review.
+ /// - `HalfOutputPrecision`, `DevicePointSize`, `LoopedSampleOutputs`, `NativeLogicOperation`,
+-///   `UnorderedFetchWithinDraw` and `UndefinedFetchInHelpers`: [`Allowance::Recorded`]. Each
+-///   note's documentation keeps a difference a mismatch for review.
++///   `UnorderedFetchWithinDraw`, `UndefinedFetchInHelpers` and `SubstitutedSampleCount`:
++///   [`Allowance::Recorded`]. Each note's documentation keeps a difference a mismatch for review.
+ /// - `SwizzledOpaqueBlackBorder` and `DeviceOcclusionCount`: [`Allowance::Recorded`]. Metal states
+ ///   the answer (a border colour in the format's channels and then the swizzle; the number of
+ ///   samples that passed), and the device's departs from it: a difference is a mismatch for
+@@ -373,6 +373,7 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
+         | N::LoopedSampleOutputs
+         | N::UnorderedFetchWithinDraw
+         | N::UndefinedFetchInHelpers
++        | N::SubstitutedSampleCount
+         | N::NativeLogicOperation
+         | N::SwizzledOpaqueBlackBorder
+         | N::DeviceOcclusionCount
+diff --git a/crates/metal2vulkan-validation/src/observation_contract/comparison/tests.rs b/crates/metal2vulkan-validation/src/observation_contract/comparison/tests.rs
+index 166907dddc01aaf896b65aab9cd1c2588f034865..2d8973b12cad13e8dc9c948bec7351d6af649ff5 100644
+--- a/crates/metal2vulkan-validation/src/observation_contract/comparison/tests.rs
++++ b/crates/metal2vulkan-validation/src/observation_contract/comparison/tests.rs
+@@ -94,6 +94,10 @@ fn every_precision_note_has_its_table_row() {
+             N::UndefinedFetchInHelpers,
+             Allowance::Recorded { holds: true },
+         ),
++        (
++            N::SubstitutedSampleCount,
++            Allowance::Recorded { holds: true },
++        ),
+         (N::NativeLogicOperation, Allowance::Recorded { holds: true }),
+         (N::CappedLodBias, Allowance::Unbounded),
+         (N::DeviceReconvergence, Allowance::Unbounded),
+@@ -159,6 +163,7 @@ fn every_recorded_note_answers_whether_it_holds_a_word() {
+         (N::LoopedSampleOutputs, true),
+         (N::UnorderedFetchWithinDraw, true),
+         (N::UndefinedFetchInHelpers, true),
++        (N::SubstitutedSampleCount, true),
+         (N::NativeLogicOperation, true),
+         (N::SwizzledOpaqueBlackBorder, true),
+         (N::DeviceOcclusionCount, true),
+diff --git a/crates/metal2vulkan-validation/src/observation_contract/words.rs b/crates/metal2vulkan-validation/src/observation_contract/words.rs
+index 8f6392de00cfad493c34c1554cb519ad635b7461..b4e1236886c7d46934929ffeaea8d24e4dcddf88 100644
+--- a/crates/metal2vulkan-validation/src/observation_contract/words.rs
++++ b/crates/metal2vulkan-validation/src/observation_contract/words.rs
+@@ -326,6 +326,7 @@ pub fn reach(note: PrecisionNote) -> Reach {
+         | N::DeviceAlphaCoverage
+         | N::UnorderedFetchWithinDraw
+         | N::UndefinedFetchInHelpers
++        | N::SubstitutedSampleCount
+         | N::NativeLogicOperation
+         | N::SnormMinimumKept
+         | N::DeviceDepthBias
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index b10a38e8545587d81d991658745dd2e8f492adf3..a8cb518ecc81acf19811009fd9aa95b682261001 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1421,6 +1421,7 @@ codec_enum! {
+         PlaneSampleConversion,
+         ExtendedRangeFetch,
+         UndefinedFetchInHelpers,
++        SubstitutedSampleCount,
+     }
+     BindingSource {
+         Buffer(f0), Synthetic { stage, binding }, IdentityArray,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 30625b8e5b3c0d996d9365da4847cace84c4c1d1..c94ce2f872ddea97a9764b842a56171391043c21 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2467;
++pub const SEMANTICS_VERSION: u32 = 2468;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2467;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 630;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 631;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 630;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2622;
++pub const RUNTIME_VERSION: u32 = 2623;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/device/metal.rs b/crates/metal2vulkan/src/device/metal.rs
+index aeca6d852342713c15df0905d03a4746b1bb8351..d0e54535e37a96112a964a958dcd55c5fa2f26f5 100644
+--- a/crates/metal2vulkan/src/device/metal.rs
++++ b/crates/metal2vulkan/src/device/metal.rs
+@@ -42,7 +42,8 @@ pub struct MetalDeviceProperties {
+     /// (`maxBufferSize` where it states one, within `maxMemoryAllocationSize`).
+     pub max_buffer_length: u64,
+     /// Sample counts usable for color, depth and stencil attachments alike, of the 1, 2, 4 and 8
+-    /// a Mac's Metal renders (8 on a Mac's AMD GPU and on Apple10, not on Apple9).
++    /// a Mac's Metal renders (8 on a Mac's AMD GPU and on Apple10, not on Apple9). 2 where the
++    /// device renders it at 4 (`DeviceProfile::vulkan_sample_count`).
+     pub raster_sample_counts: vk::SampleCountFlags,
+     /// Per-stage simd feasibility. A kernel's simdgroups that no subgroup tier runs are emulated,
+     /// for operations in workgroup-uniform control flow.
+@@ -224,10 +225,18 @@ impl MetalDeviceProperties {
+             argument_buffers_tier,
+             read_write_texture_tier,
+             max_buffer_length,
+-            raster_sample_counts: l.framebuffer_color_sample_counts
+-                & l.framebuffer_depth_sample_counts
+-                & l.framebuffer_stencil_sample_counts
+-                & TEXTURE_SAMPLE_COUNTS,
++            raster_sample_counts: {
++                let counts = l.framebuffer_color_sample_counts
++                    & l.framebuffer_depth_sample_counts
++                    & l.framebuffer_stencil_sample_counts;
++                // Two samples render at four where the device has no two
++                // (`DeviceProfile::vulkan_sample_count`).
++                let two = match profile.vulkan_sample_count(2) {
++                    2 => vk::SampleCountFlags::empty(),
++                    _ => vk::SampleCountFlags::COUNT_2,
++                };
++                (counts | two) & TEXTURE_SAMPLE_COUNTS
++            },
+             simd: SimdSupport {
+                 vertex: stage(Stage::Vertex),
+                 fragment: stage(Stage::Fragment),
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+index 094f06e7c968d1d57c68d2b9241786756a5116f5..f869a724dfe5beae1164296d65c720bbf1fc9284 100644
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -108,6 +108,25 @@ impl DeviceProfile {
+         &self.fields.limits
+     }
+ 
++    /// The Vulkan sample count at which a Metal render of `count` samples rasterizes on this
++    /// device: Metal's own count, except 2 on a device whose color, depth and stencil
++    /// attachments all take 4 but not all take 2 (ARM's Mali before its v12 architecture has
++    /// no two-sample pattern), which renders at 4 so that a guest's two-sample pass and its
++    /// resolve still draw. Such a pipeline records `PrecisionNote::SubstitutedSampleCount`, and
++    /// one whose fragment function can tell the count is refused
++    /// (`pipeline::link::graphics`'s `substituted_samples`). The fingerprint holds the limits.
++    pub fn vulkan_sample_count(&self, count: u32) -> u32 {
++        use crate::vk::SampleCountFlags as S;
++        let l = &self.fields.limits;
++        let all = l.framebuffer_color_sample_counts
++            & l.framebuffer_depth_sample_counts
++            & l.framebuffer_stencil_sample_counts;
++        match count == 2 && !all.contains(S::COUNT_2) && all.contains(S::COUNT_4) {
++            true => 4,
++            false => count,
++        }
++    }
++
+     /// The bytes of every stage's push window on the device: its `maxPushConstantsSize`, up to
+     /// 256, and at least 128, Vulkan's least, below which `Device::from_queries` refuses the
+     /// description. A function pushes its fields in its window and puts those past it in a
+diff --git a/crates/metal2vulkan/src/device/tests/subgroup.rs b/crates/metal2vulkan/src/device/tests/subgroup.rs
+index 661e9fd6f8648b709ee282be12974ba3624b21b0..05dd9194ceb1d13da8fccd760e43caa34f1828d0 100644
+--- a/crates/metal2vulkan/src/device/tests/subgroup.rs
++++ b/crates/metal2vulkan/src/device/tests/subgroup.rs
+@@ -680,7 +680,7 @@ fn no_profile_answers_more_than_an_apple_gpu() {
+             "{stem}"
+         );
+         assert_eq!(m.max_threadgroup_memory_length, 32 * 1024, "{stem}");
+-        let renders = both & l.framebuffer_stencil_sample_counts;
++        let renders = with_substituted_two(both & l.framebuffer_stencil_sample_counts);
+         assert_eq!(m.raster_sample_counts, renders & metal, "{stem}");
+         assert_eq!(m.max_texture_dimension_2d, 16_384, "{stem}");
+     }
+@@ -689,13 +689,18 @@ fn no_profile_answers_more_than_an_apple_gpu() {
+         pascal.metal_properties().max_threads_per_threadgroup,
+         [1024, 1024, 1024]
+     );
++    // lavapipe renders no two samples, so it renders Metal's two at four.
+     let lavapipe = device("lavapipe");
+     assert_eq!(
+         lavapipe.metal_properties().raster_sample_counts,
+         vk::SampleCountFlags::COUNT_1
++            | vk::SampleCountFlags::COUNT_2
+             | vk::SampleCountFlags::COUNT_4
+             | vk::SampleCountFlags::COUNT_8
+     );
++    assert_eq!(lavapipe.profile().vulkan_sample_count(2), 4);
++    assert_eq!(lavapipe.profile().vulkan_sample_count(4), 4);
++    assert_eq!(lavapipe.profile().vulkan_sample_count(1), 1);
+     let m3 = device("moltenvk-m3");
+     assert_eq!(
+         m3.metal_properties().raster_sample_counts,
+@@ -737,6 +742,16 @@ fn float32_filtering_needs_each_32bit_float_format() {
+     assert!(!dev.metal_properties().supports_32bit_float_filtering);
+ }
+ 
++/// `counts` with 2 where it lacks 2 but has 4: two samples render at four
++/// (`DeviceProfile::vulkan_sample_count`).
++fn with_substituted_two(counts: vk::SampleCountFlags) -> vk::SampleCountFlags {
++    use vk::SampleCountFlags as S;
++    match !counts.contains(S::COUNT_2) && counts.contains(S::COUNT_4) {
++        true => counts | S::COUNT_2,
++        false => counts,
++    }
++}
++
+ #[test]
+ fn metal_properties_report_d3_d4_values() {
+     for (stem, _) in committed_profiles() {
+@@ -755,13 +770,14 @@ fn metal_properties_report_d3_d4_values() {
+         );
+         assert_eq!(
+             m.raster_sample_counts,
+-            l.framebuffer_color_sample_counts
+-                & l.framebuffer_depth_sample_counts
+-                & l.framebuffer_stencil_sample_counts
+-                & (vk::SampleCountFlags::COUNT_1
+-                    | vk::SampleCountFlags::COUNT_2
+-                    | vk::SampleCountFlags::COUNT_4
+-                    | vk::SampleCountFlags::COUNT_8),
++            with_substituted_two(
++                l.framebuffer_color_sample_counts
++                    & l.framebuffer_depth_sample_counts
++                    & l.framebuffer_stencil_sample_counts
++            ) & (vk::SampleCountFlags::COUNT_1
++                | vk::SampleCountFlags::COUNT_2
++                | vk::SampleCountFlags::COUNT_4
++                | vk::SampleCountFlags::COUNT_8),
+             "{stem}"
+         );
+         assert_eq!(
+diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
+index 74b150aec58e39aec487fd98ff065b163cc899a8..af4c332ec4a3bbe53eea9ad55ccb14e00745fe24 100644
+--- a/crates/metal2vulkan/src/pipeline/artifact.rs
++++ b/crates/metal2vulkan/src/pipeline/artifact.rs
+@@ -1687,6 +1687,19 @@ pub enum PrecisionNote {
+     /// Validation derives no tolerance and no explanation from it: a difference stays a
+     /// mismatch for review.
+     DeviceAlphaCoverage,
++    /// A render pipeline of two samples rasterizes, blends and resolves at four, on a device
++    /// whose color, depth and stencil attachments take four samples but not two
++    /// (`DeviceProfile::vulkan_sample_count`; ARM's Mali before v12 has no two-sample pattern).
++    /// Its textures of two samples hold four, at the device's standard positions for four, and
++    /// a resolve averages the four. An edge covers in quarters where Metal covers in halves, and
++    /// a two-sample texture read at sample 0 or 1 reads the first two of the four. A pipeline
++    /// whose fragment function counts Metal's samples (`[[sample_id]]`, `[[sample_mask]]`, a
++    /// loop over its covered samples, an interpolation at a sample) or whose private masks do is
++    /// refused. Recorded on the fragment stage.
++    ///
++    /// Validation derives no tolerance and no explanation from it: a difference stays a
++    /// mismatch for review.
++    SubstitutedSampleCount,
+     /// A fragment function reads an `interpolant` through `interpolate_at_offset(offset)`, which
+     /// Metal evaluates at the offset as given from the pixel's upper-left corner, at any distance
+     /// and on no grid (the Apple M3 Max, macOS 27.0.1: an offset of 0.999 read at 0.999, one of
+@@ -2286,6 +2299,9 @@ impl PrecisionNote {
+                 "metal2vulkan-degrade-coverage-reads-rounded-alpha"
+             }
+             PrecisionNote::DeviceAlphaCoverage => "metal2vulkan-degrade-device-alpha-coverage",
++            PrecisionNote::SubstitutedSampleCount => {
++                "metal2vulkan-degrade-substituted-sample-count"
++            }
+             PrecisionNote::DeviceInterpolationOffset => {
+                 "metal2vulkan-degrade-device-interpolation-offset"
+             }
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index a3e6a5e7aad3ea317f876ae3cde048006236abd0..31d219dce8071c2b17a1f5132cf2e237eae6bb29 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -963,6 +963,15 @@ impl Device {
+             d,
+             fragment.as_ref().map(|f| f.artifact()),
+         )?;
++        // Metal's private masks count Metal's samples, which a substituted count does not have
++        // (`DeviceProfile::vulkan_sample_count`).
++        if p.vulkan_sample_count(d.raster_sample_count) != d.raster_sample_count
++            && crate::pipeline::private_state::applied_masks(d).is_some()
++        {
++            return Err(crate::pipeline::link::graphics::substituted_refusal(
++                d.raster_sample_count,
++            ));
++        }
+         crate::pipeline::private_state::alpha_tested(d, fragment.as_ref().map(|f| f.artifact()))?;
+         crate::pipeline::private_state::depth_compares_clamped(
+             d,
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 45a8f86fa8ca9364481c438af14c402ad3a38388..a981ca915e62946ee58b9b0467a8a68981a1fd2c 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -462,10 +462,19 @@ pub fn link(
+         }
+         LinkInputs::Standalone | LinkInputs::Compute => (VertexInputState::default(), None),
+     };
+-    let fragment_notes = graphics
++    let mut fragment_notes = graphics
+         .as_ref()
+         .map(graphics::coverage_notes)
+         .unwrap_or_default();
++    // A count the device renders at another (`DeviceProfile::vulkan_sample_count`).
++    if let LinkInputs::Render(r) | LinkInputs::Mesh(r) = inputs {
++        if r.rasterization_enabled
++            && p.vulkan_sample_count(r.raster_sample_count) != r.raster_sample_count
++        {
++            fragment_notes.push(PrecisionNote::SubstitutedSampleCount);
++            fragment_notes.sort_unstable();
++        }
++    }
+     // Totality: every relocation of every stage resolves. A miss is a link bug.
+     for a in stages {
+         if let Some((sym, _)) = a
+@@ -518,6 +527,7 @@ fn render_state(
+     gs.color_outputs = color_outputs(fs)?;
+     gs.interpolates_at_sample =
+         fragment.is_some_and(|f| graphics::interpolates_at_sample(&f.module.words));
++    graphics::substituted_samples(r, fs, gs.interpolates_at_sample, p)?;
+     Ok(gs)
+ }
+ 
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index c70085f5f03461359df9ca063b8128d88e025975..78e9f166022f0e41a4bcfd2393d847c5132cd83a 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -668,7 +668,7 @@ pub fn graphics_state(
+             )
+         })
+     });
+-    let rasterization_samples = samples(r.raster_sample_count)?;
++    let rasterization_samples = samples(p.vulkan_sample_count(r.raster_sample_count))?;
+     // A fetched attachment or input attachment is read at the invocation's own
+     // sample by a stage compiled for a multisampled pipeline, and at the pixel by one compiled
+     // for one sample (see the module docs): a stage compiled for the other kind declares an image
+@@ -843,6 +843,17 @@ fn reads_primitive_id(io: &StageIo) -> bool {
+ /// (`[[position]]`'s z and w, `[[point_coord]]`, `[[barycentric_coord]]`, a centroid varying) read
+ /// where Vulkan evaluates them, noted by the compile layer. A function that writes memory runs as
+ /// any other, as many times as the device runs it (`PrecisionNote::DeviceFragmentRuns`).
++/// Whether a smooth varying of fragment interface `io` is sampled where `reads` says.
++fn interpolated(io: &crate::pipeline::stage_io::StageIo, reads: fn(Sampling) -> bool) -> bool {
++    io.inputs.iter().any(|v| match v.role {
++        IoRole::Varying {
++            interpolation: Some(Interpolation::Smooth { sampling, .. }),
++            ..
++        } => reads(sampling),
++        _ => false,
++    })
++}
++
+ fn sample_invocations(
+     r: &RenderLinkInputs,
+     fs: Option<&StageInterface>,
+@@ -857,15 +868,7 @@ fn sample_invocations(
+     }
+     let io = &fs.io;
+     // An interpolant read at the center is read as a center varying.
+-    let interpolated = |reads: fn(Sampling) -> bool| {
+-        io.inputs.iter().any(|v| match v.role {
+-            IoRole::Varying {
+-                interpolation: Some(Interpolation::Smooth { sampling, .. }),
+-                ..
+-            } => reads(sampling),
+-            _ => false,
+-        })
+-    };
++    let interpolated = |reads: fn(Sampling) -> bool| interpolated(io, reads);
+     let rate = p.fields().fragment.sample_rate_shading;
+     let refused = || -> Error {
+         if rate {
+@@ -961,6 +964,52 @@ pub(crate) fn coverage_notes(g: &GraphicsState) -> Vec<PrecisionNote> {
+     }
+ }
+ 
++/// Refuses a render pipeline that rasterizes at another count than Metal's
++/// (`DeviceProfile::vulkan_sample_count`: two samples at four) where its fragment function `fs`
++/// could tell the count: it reads `[[sample_id]]` or `[[sample_mask]]`, writes a sample mask,
++/// loops over its covered samples, takes a varying sampled per sample (which runs it once per
++/// covered sample), or interpolates at a sample (`interpolates_at_sample`), each of which counts
++/// samples Metal does not have. Every other pipeline draws, resolves and blends at
++/// the device's count (`PrecisionNote::SubstitutedSampleCount`).
++pub(crate) fn substituted_samples(
++    r: &RenderLinkInputs,
++    fs: Option<&StageInterface>,
++    interpolates_at_sample: bool,
++    p: &DeviceProfile,
++) -> Result<(), Error> {
++    let count = r.raster_sample_count;
++    if !r.rasterization_enabled || p.vulkan_sample_count(count) == count {
++        return Ok(());
++    }
++    let Some(fs) = fs else {
++        return Ok(());
++    };
++    let io = &fs.io;
++    let counts = io.builtins.iter().any(|b| {
++        matches!(
++            b,
++            StageBuiltin::SampleId | StageBuiltin::SampleMaskIn | StageBuiltin::SampleMaskOut
++        )
++    }) || !matches!(io.coverage_loop, CoverageLoop::NotNeeded)
++        || interpolates_at_sample
++        || interpolated(io, |s| s == Sampling::Sample);
++    match counts {
++        true => Err(substituted_refusal(count)),
++        false => Ok(()),
++    }
++}
++
++/// The refusal of a render pipeline of `count` samples that the device renders at another count
++/// where Metal's count shows ([`substituted_samples`]): the device lacks the count's color
++/// attachments.
++pub(crate) fn substituted_refusal(count: u32) -> Error {
++    Unsupported::needs(
++        Feature::RasterSampleCount,
++        Capability::Property(VkProperty::FramebufferColorSampleCount(count)),
++    )
++    .into()
++}
++
+ /// Whether the pipeline's alpha to coverage stays enabled (see the module docs): only over a
+ /// fragment output whose alpha it reads, a four-component float first output at attachment 0.
+ /// Without one, Metal's coverage is the rasterizer's, as with alpha to coverage off. Over an
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests/render.rs b/crates/metal2vulkan/src/pipeline/link/tests/render.rs
+index 2d20f5ea987fbf5ec54d3c670c826c2deeeac515..e487f3fab317cc3d593452b2fe5415eaa5c3e61f 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests/render.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests/render.rs
+@@ -2439,3 +2439,71 @@ fn packed_ten_bit_attachments_link_render_pipelines() {
+ fn tied(u: Unsupported, attachment: Attachment) -> Error {
+     Error::Unsupported(u.at(Location::render_pipeline().with_attachment(attachment)))
+ }
++
++/// Two samples rasterize at four on a device whose attachments take four but not two
++/// (`DeviceProfile::vulkan_sample_count`: lavapipe), recording
++/// `PrecisionNote::SubstitutedSampleCount` on the fragment stage, and at two where the device
++/// renders two (moltenvk-m3), recording nothing. A fragment function that reads or writes
++/// `[[sample_mask]]`, or takes a varying sampled per sample, counts Metal's samples, so it is
++/// refused where the count is substituted.
++#[test]
++fn two_samples_render_at_four_where_the_device_has_no_two() {
++    use crate::pipeline::stage_io::StageBuiltin as B;
++    for (stem, vulkan) in [
++        ("lavapipe", vk::SampleCountFlags::COUNT_4),
++        ("moltenvk-m3", vk::SampleCountFlags::COUNT_2),
++    ] {
++        let p = profile(stem);
++        let mut r = RenderLinkInputs::new();
++        r.raster_sample_count = 2;
++        let va = artifact(iface(Stage::Vertex, vec![], vec![]), None);
++        let fa = artifact(iface(Stage::Fragment, vec![], vec![]), None);
++        let l = link(&[&va, &fa], &LinkInputs::Render(Box::new(r.clone())), &p)
++            .unwrap_or_else(|e| panic!("{stem}: {e}"));
++        let substituted = vulkan == vk::SampleCountFlags::COUNT_4;
++        assert_eq!(
++            l.fragment_notes
++                .contains(&PrecisionNote::SubstitutedSampleCount),
++            substituted,
++            "{stem}"
++        );
++        let g = l.graphics.expect("graphics");
++        assert_eq!(g.rasterization_samples, vulkan, "{stem}");
++        let smooth = Some(Interpolation::Smooth {
++            sampling: Sampling::Sample,
++            perspective: true,
++        });
++        let sample = varying("s", io_ty(IoNumeric::Float, 4), smooth);
++        let mut counting = Vec::new();
++        for builtin in [B::SampleMaskIn, B::SampleMaskOut] {
++            let mut fs = iface(Stage::Fragment, vec![], vec![]);
++            fs.io.builtins.push(builtin);
++            counting.push((format!("{builtin:?}"), fs));
++        }
++        let mut fs = iface(Stage::Fragment, vec![], vec![]);
++        fs.io = stage_io(vec![sample], vec![]);
++        counting.push(("a sample varying".to_string(), fs));
++        // The vertex stage that writes the varying.
++        let mut vs = iface(Stage::Vertex, vec![], vec![]);
++        vs.io = positioned(
++            Stage::Vertex,
++            stage_io(vec![], vec![varying("s", io_ty(IoNumeric::Float, 4), None)]),
++        );
++        let vsa = artifact(vs, None);
++        for (builtin, fs) in counting {
++            let fa = artifact(fs, None);
++            let linked = link(&[&vsa, &fa], &LinkInputs::Render(Box::new(r.clone())), &p);
++            match substituted {
++                true => match linked {
++                    Err(Error::Unsupported(u)) => {
++                        assert_eq!(u.feature, Feature::RasterSampleCount, "{stem}: {builtin}")
++                    }
++                    other => panic!("{stem}: {builtin}: {other:?}"),
++                },
++                false => {
++                    linked.unwrap_or_else(|e| panic!("{stem}: {builtin}: {e}"));
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index a09ecd6c0cf32812fdedcb564d6ac499d299a173..a12974194cb20ada34b4c6b6d31973e7d0ab1aba 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6670,6 +6670,7 @@ method	metal2vulkan::device::DeviceProfile::uniform_base_alignment	pub fn unifor
+ method	metal2vulkan::device::DeviceProfile::uniform_view_words	pub fn uniform_view_words(&self) -> u32
+ method	metal2vulkan::device::DeviceProfile::union_requirements	pub fn union_requirements(&self, a: &Requirements, b: &Requirements) -> Requirements
+ method	metal2vulkan::device::DeviceProfile::vertex_entry_inputs	pub fn vertex_entry_inputs(&self, d: &EntryDescriptor<'_>, vertex: Option<&VertexDescriptor>, budget: &Budget) -> Result<LoweringInputs, Error>
++method	metal2vulkan::device::DeviceProfile::vulkan_sample_count	pub fn vulkan_sample_count(&self, count: u32) -> u32
+ method	metal2vulkan::device::EnableSet::new	pub fn new() -> EnableSet
+ method	metal2vulkan::device::EnabledCaps::portability_withholds	pub fn portability_withholds(&self, feature: VkFeature) -> bool
+ method	metal2vulkan::device::Exposure::exposed	pub fn exposed(self, api: ApiVersion, extensions: &BTreeSet<VkExtension>) -> bool
+@@ -8969,6 +8970,7 @@ variant	metal2vulkan-runtime::PrecisionNote::SimdgroupAccessOrder	SimdgroupAcces
+ variant	metal2vulkan-runtime::PrecisionNote::SnormMinimumKept	SnormMinimumKept
+ variant	metal2vulkan-runtime::PrecisionNote::SrgbTexelDecode	SrgbTexelDecode
+ variant	metal2vulkan-runtime::PrecisionNote::StencilOutputOverlap	StencilOutputOverlap
++variant	metal2vulkan-runtime::PrecisionNote::SubstitutedSampleCount	SubstitutedSampleCount
+ variant	metal2vulkan-runtime::PrecisionNote::SwizzledOpaqueBlackBorder	SwizzledOpaqueBlackBorder
+ variant	metal2vulkan-runtime::PrecisionNote::TessellationFactorEdgeCases	TessellationFactorEdgeCases
+ variant	metal2vulkan-runtime::PrecisionNote::TessellationFactorInstance	TessellationFactorInstance
+@@ -10456,6 +10458,7 @@ variant	metal2vulkan::pipeline::PrecisionNote::SimdgroupAccessOrder	SimdgroupAcc
+ variant	metal2vulkan::pipeline::PrecisionNote::SnormMinimumKept	SnormMinimumKept
+ variant	metal2vulkan::pipeline::PrecisionNote::SrgbTexelDecode	SrgbTexelDecode
+ variant	metal2vulkan::pipeline::PrecisionNote::StencilOutputOverlap	StencilOutputOverlap
++variant	metal2vulkan::pipeline::PrecisionNote::SubstitutedSampleCount	SubstitutedSampleCount
+ variant	metal2vulkan::pipeline::PrecisionNote::SwizzledOpaqueBlackBorder	SwizzledOpaqueBlackBorder
+ variant	metal2vulkan::pipeline::PrecisionNote::TessellationFactorEdgeCases	TessellationFactorEdgeCases
+ variant	metal2vulkan::pipeline::PrecisionNote::TessellationFactorInstance	TessellationFactorInstance
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index 0a433741039fa01453f620adb10a1107938fa9ed..dabc67e3d8f15a6ad223f897da02bd8d05ec2825 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -145,7 +145,7 @@ Columns:
+ | `SamplerBicubicFilter` | A use of Metal's bicubic filter that no Metal reading establishes | every device (not implemented) | `ours` | 2: `crates/metal2vulkan/src/lower/sampler/bicubic.rs (refuse)`, `crates/metal2vulkan/src/lower/sampler/select.rs (bicubic_refused)` | `system`: bicubic filtering forms Metal does not establish, through a constexpr sampler of filter::bicubic (a runtime sampler of MTLSamplerMinMagFilterCubic filters as nearest) |
+ | `IntersectionFunctionTable` | A ray intersection through intersection functions | every device (not implemented) | `ours` | 6: `crates/metal2vulkan/src/lower/raytracing/mod.rs (intersect, 2 sites)`, `crates/metal2vulkan/src/lower/raytracing/mod.rs (null_table)` (+3) | `rare`: ray tracing (out of scope by ruling) |
+ | `IndependentBlending` | Color attachments whose write masks or blend states differ, as Metal sets them per attachment, on a device without `independentBlend`, where no... | devices without VkFeature::IndependentBlend | `device` | 1: `crates/metal2vulkan/src/pipeline/link/graphics.rs (uniform_blend)` | `rare`: per-attachment blending on a device without independentBlend |
+-| `RasterSampleCount` | A `rasterSampleCount` outside the device's framebuffer sample counts for the pipeline's attachments (`framebuffer*SampleCounts`), and, for a color... | devices without a capability the site computes | `device` | 1: `crates/metal2vulkan/src/pipeline/graphics.rs (sample_count_properties)` | `app`: a sample count a device lacks for the attachments |
++| `RasterSampleCount` | A `rasterSampleCount` outside the device's framebuffer sample counts for the pipeline's attachments (`framebuffer*SampleCounts`), and, for a color... | devices without VkProperty::FramebufferColorSampleCount; devices without a capability the site computes | `device` | 2: `crates/metal2vulkan/src/pipeline/graphics.rs (sample_count_properties)`, `crates/metal2vulkan/src/pipeline/link/graphics.rs (substituted_refusal)` | `app`: a sample count a device lacks for the attachments |
+ | `TriangleFillLines` | The render encoder's `MTLTriangleFillModeLines` (`polygonMode` `LINE`) on a device without `fillModeNonSolid` | devices short of a Vulkan feature the site names | `device` | via a helper: 1: `crates/metal2vulkan/src/metal/state.rs (polygon_mode)` | `app`: wireframe on a device without fillModeNonSolid |
+ | `TriangleFillPoints` | The render encoder's `TriangleFillMode::Points` (`polygonMode` `POINT`) on a device without `fillModeNonSolid`, or on a portability-subset device... | devices short of a Vulkan feature the site names | `device` | 1: `crates/metal2vulkan/src/metal/state.rs (polygon_mode)` | `system`: Apple's GL renderer's glPolygonMode(GL_POINT) on a device without fillModeNonSolid, or a portability-subset device without pointPolygons (MoltenVK) |
+ | `DepthClipClamp` | The render encoder's `MTLDepthClipModeClamp` (`depthClampEnable`) on a device without `depthClamp` | devices short of a Vulkan feature the site names | `device` | via a helper: 1: `crates/metal2vulkan/src/metal/state.rs (depth_clamp_enable)` | `app`: depth clamp on a device without depthClamp |
+@@ -475,7 +475,7 @@ Each refusal's sites, with the function that builds it.
+ - `feature::SamplerBicubicFilter`: `crates/metal2vulkan/src/lower/sampler/bicubic.rs (refuse)`; `crates/metal2vulkan/src/lower/sampler/select.rs (bicubic_refused)`
+ - `feature::IntersectionFunctionTable`: `crates/metal2vulkan/src/lower/raytracing/mod.rs (intersect, 2 sites)`; `crates/metal2vulkan/src/lower/raytracing/mod.rs (null_table)`; `crates/metal2vulkan/src/lower/raytracing/mod.rs (select_table)`; `crates/metal2vulkan/src/lower/raytracing/mod.rs (table_of)`; `crates/metal2vulkan/src/lower/select.rs (route_air)`
+ - `feature::IndependentBlending`: `crates/metal2vulkan/src/pipeline/link/graphics.rs (uniform_blend)`
+-- `feature::RasterSampleCount`: `crates/metal2vulkan/src/pipeline/graphics.rs (sample_count_properties)`
++- `feature::RasterSampleCount`: `crates/metal2vulkan/src/pipeline/graphics.rs (sample_count_properties)`; `crates/metal2vulkan/src/pipeline/link/graphics.rs (substituted_refusal)`
+ - `feature::TriangleFillLines`: `crates/metal2vulkan/src/metal/state.rs (polygon_mode)`
+ - `feature::TriangleFillPoints`: `crates/metal2vulkan/src/metal/state.rs (polygon_mode)`
+ - `feature::DepthClipClamp`: `crates/metal2vulkan/src/metal/state.rs (depth_clamp_enable)`
