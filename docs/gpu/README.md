@@ -23,6 +23,11 @@ drivers). For build instructions, architecture overview, and test commands, see
 - [Stretched Photos thumbnails on the Adreno 750](adreno-narrow-unsigned-to-float.md) — the
   Qualcomm compiler fold of `float(narrow load) >= c` behind the Photos grid's lost aspect fill
   (#915), its probe, and why metal2vulkan converts a narrow unsigned integer as signed.
+- [The Mali-G610 through Mesa's PanVK on kbase](mali-g610-panvk.md) — why Arm's r32p1 driver
+  on the Dimensity 8100 is below the floor, PanVK on Arm's kernel driver from user space, what the
+  fork needed (host imports mapped and flushed, no DRM syncobjs, linear swapchain buffers, spills
+  stored in helper invocations, behind a GPU fault when scrolling Settings), and two samples
+  rendered at four.
 - [Frame rate on PowerVR C-Series (Pixel 11 Pro, Tensor G6)](powervr.md) — measuring without
   root, `gpu-host`'s performance hint session (83–93 frames a second on a Home Screen drag
   without it, 100–109 with it), the fewer bytes synced and copied in per frame (announced
