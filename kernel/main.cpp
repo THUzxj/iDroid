@@ -224,6 +224,8 @@ int main(int argc, char** argv) {
   iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
+  // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
+  if (first_pid == 1) gpu::write_corevideo_alignment();
   vm::reserve_all();
   install_signal_handlers();
   install_seccomp();

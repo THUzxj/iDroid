@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -22,6 +23,7 @@
 #include "gpu_link.h"
 #include "iosurface.h"
 #include "log.h"
+#include "path.h"
 #include "shm.h"
 #include "vm.h"
 
@@ -500,6 +502,43 @@ bool use_host(const char* socket_path) {
 bool present() { return g_present; }
 
 uint32_t surface_row_alignment() { return g_surface_rows; }
+
+void write_corevideo_alignment() {
+  const char* root = path::root();
+  if (!root || !*root) return;
+  char dir[path::kMax], file[path::kMax + 64], fresh[path::kMax + 80];
+  snprintf(dir, sizeof dir, "%s/private/var/preferences", root);
+  snprintf(file, sizeof file, "%s/com.apple.corevideo.plist", dir);
+  snprintf(fresh, sizeof fresh, "%s.new", file);
+  char plist[512];
+  const int n = snprintf(plist, sizeof plist,
+                         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                         "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                         "<plist version=\"1.0\">\n<dict>\n"
+                         "\t<key>corevideo_minimum_alignment</key>\n\t<integer>%u</integer>\n"
+                         "</dict>\n</plist>\n",
+                         g_surface_rows);
+  // The same file already there: nothing to write.
+  if (int fd = ::open(file, O_RDONLY | O_CLOEXEC); fd >= 0) {
+    char have[sizeof plist];
+    const ssize_t got = read(fd, have, sizeof have);
+    ::close(fd);
+    if (got == n && memcmp(have, plist, n) == 0) return;
+  }
+  mkdir(dir, 0755);
+  int fd = ::open(fresh, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  bool ok = fd >= 0 && write(fd, plist, n) == n;
+  if (fd >= 0) ok = ::close(fd) == 0 && ok;
+  if (ok) ok = rename(fresh, file) == 0;
+  if (!ok) {
+    logf("ikernel: cannot write %s (errno %d)", file, errno);
+    unlink(fresh);
+    return;
+  }
+  logf("ikernel: CoreVideo aligns its buffers' rows to %u bytes (corevideo_minimum_alignment)",
+       g_surface_rows);
+}
 
 void keep_from(const char* program) {
   if (g_nkept < kMaxKept) snprintf(g_kept[g_nkept++], sizeof g_kept[0], "%s", program);
