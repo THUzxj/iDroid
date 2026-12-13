@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xingjian <xingjian.zhang@qq.com>
+Date: Sun, 13 Dec 2026 07:13:34 -0500
+Subject: [PATCH] panvk: recompute input attachment conversions at each render
+ pass
+
+The conversions a shader's attachment reads (input attachments and tile
+image reads) decode the tile buffer with are of the bound color
+attachments' formats, which each render pass sets anew, but they were
+recomputed only when the input attachment map changed. A later pass in
+the same command buffer whose attachments differ in format while the map
+stays the same, the identity map most often, read its tiles through the
+earlier pass's conversions: an RGBA16F or BGRA8 tile decoded as the other
+format comes out as saturated red and black blocks. Recompute them when
+the render state is dirty too.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Xingjian <xingjian.zhang@qq.com>
+---
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index b31226cbbb660e9193f23ef6cc3ac8e0f592b6e5..1588717d40878f51fa4ccac26fa7ab502a2d6bc5 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -959,7 +959,10 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+ 
+    }
+ 
+-   if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
++   /* The conversions are of the bound attachments' formats, which each
++    * render pass sets anew, while the map can stay the same across passes. */
++   if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
++       gfx_state_dirty(cmdbuf, RENDER_STATE))
+       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
+ 
+    const struct panvk_shader_variant *vs =

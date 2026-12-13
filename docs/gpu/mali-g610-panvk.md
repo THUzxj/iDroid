@@ -92,6 +92,20 @@ falls back to the CPU rather than crash the probe.
    one large triangle runs clean, over a 16×16 grid of them it faults on the first frame. Mesa's
    commit 33e678764 ("pan/bi: Restore VA_MEMORY_ACCESS_FORCE for spills and refills") is picked
    as it is.
+10. **Attachment reads in a later pass.** The home screen's glass (the dock, the search pill,
+    the band under the status bar) flickered: whole tiles of it came out saturated red and black,
+    in some frames over most of the screen. Core Animation reads what it drew there through
+    Metal's framebuffer fetch, which metal2vulkan lowers to `VK_EXT_shader_tile_image` reads on
+    PanVK, and PanVK decodes the tile buffer with a conversion of each color attachment's format,
+    handed to the shader at run time. It computed the conversions only when the input attachment
+    map changed, and the map stays the identity from pass to pass, so a later pass in the same
+    command buffer whose attachments differ in format (an `RGBA16Float` scratch target after the
+    `BGRA8Unorm` framebuffer) decoded its tiles as the earlier pass's format. They are computed
+    again whenever a render pass sets the attachments. Upstream PanVK computes them the same way.
+    How often it shows varies from boot to boot, with the order Core Animation encodes its passes
+    in: screenshots during the home screen's page swipes showed it in none to 5 of 6 frames. With
+    the patch, none of 24 screenshots of the app switcher's glass showed it, nor did the home
+    screen in use.
 
 ## Two samples render at four
 
