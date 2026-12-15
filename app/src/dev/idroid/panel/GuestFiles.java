@@ -49,11 +49,32 @@ final class GuestFiles {
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        optionalAxBridge(c, root);
         daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
+    }
+
+    /**
+     * Strictly opt-in UI test bridge: never copies {@code idroid-axbridge} into the guest root
+     * unless the developer/tester explicitly created {@code files/ax-bridge} or
+     * {@code root/private/var/idroid/ax-bridge-enabled}. Regular users pay zero disk or boot cost.
+     */
+    private static void optionalAxBridge(Context c, File root) {
+        File guestFlag = new File(root, "private/var/idroid/ax-bridge-enabled");
+        if (!new File(c.getFilesDir(), "ax-bridge").exists() && !guestFlag.exists()) return;
+        if (!guestFlag.exists()) {
+            File dir = guestFlag.getParentFile();
+            if (dir != null) dir.mkdirs();
+            try {
+                guestFlag.createNewFile();
+            } catch (IOException e) {
+                Log.w(TAG, "cannot create guest ax-bridge flag: " + e.getMessage());
+            }
+        }
+        copy(c, "assets/daemons-opt/", new File(root, "usr/libexec"));
     }
 
     private static void camera(Context c, File root) {

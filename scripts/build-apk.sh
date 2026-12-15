@@ -170,6 +170,13 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+# Optional developer UI test bridge (guest/axbridge): stored separately under assets/daemons-opt
+# so GuestFiles only installs it when the user explicitly opts into ax-bridge test mode.
+if [ -f build/guest-axbridge/idroid-axbridge ]; then
+  mkdir -p "$O/assets/daemons-opt"
+  cp build/guest-axbridge/idroid-axbridge "$O/assets/daemons-opt/"
+  (cd "$O" && zip -q -r base.apk assets/daemons-opt)
+fi
 if [ -f build/guest-dns/idroid-dns-mac ]; then
   mkdir -p "$O/assets/daemons-mac"
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"
