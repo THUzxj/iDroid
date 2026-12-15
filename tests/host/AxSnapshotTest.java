@@ -97,6 +97,49 @@ public final class AxSnapshotTest {
                         0f, 0f, 1f, 1f, true, false, false, true, false, false)));
         check(dup.nodes.isEmpty(), "non-positive id skipped");
 
+        // 5. Rotation mapping (visual 0..1 -> portrait digitizer 0..1)
+        float[] r0 = AxSnapshot.mapVisualToDigitizer(0.2f, 0.8f, 0);
+        check(Math.abs(r0[0] - 0.2f) < 1e-5f && Math.abs(r0[1] - 0.8f) < 1e-5f, "rot 0");
+        float[] r1 = AxSnapshot.mapVisualToDigitizer(0.2f, 0.8f, 1);
+        check(Math.abs(r1[0] - 0.2f) < 1e-5f && Math.abs(r1[1] - 0.2f) < 1e-5f, "rot 90");
+        float[] r2 = AxSnapshot.mapVisualToDigitizer(0.2f, 0.8f, 2);
+        check(Math.abs(r2[0] - 0.8f) < 1e-5f && Math.abs(r2[1] - 0.2f) < 1e-5f, "rot 180");
+        float[] r3 = AxSnapshot.mapVisualToDigitizer(0.2f, 0.8f, 3);
+        check(Math.abs(r3[0] - 0.8f) < 1e-5f && Math.abs(r3[1] - 0.8f) < 1e-5f, "rot 270");
+
+        // 6. Wire JSON parsing (matching guest/axbridge/idroid-axbridge.c output)
+        String wireJson = "{\"seq\":7,\"timestampMs\":1797318362858,\"pid\":167,\"screen\":[390.0,844.0],"
+                + "\"bundleId\":\"com.apple.Preferences\",\"screenTitle\":\"\\u8bbe\\u7f6e\","
+                + "\"nodes\":["
+                + "{\"id\":1,\"parentId\":0,\"children\":[2,3],\"role\":\"container\",\"identifier\":\"com.apple.Preferences\","
+                + "\"label\":\"\",\"value\":\"\",\"rect\":[0.0,0.0,1.0,1.0],"
+                + "\"clickable\":false,\"scrollable\":true,\"editable\":false,\"enabled\":true,\"selected\":false,\"dangerous\":false},"
+                + "{\"id\":2,\"parentId\":1,\"children\":[],\"role\":\"button\",\"identifier\":\"WiFi\","
+                + "\"label\":\"Wi-Fi\\n\\\"HKU\\\"\",\"value\":\"On\",\"rect\":[0.041,0.4119,0.959,0.4787],"
+                + "\"clickable\":true,\"scrollable\":false,\"editable\":false,\"enabled\":true,\"selected\":false,\"dangerous\":false},"
+                + "{\"id\":3,\"parentId\":1,\"children\":[],\"role\":\"button\",\"identifier\":\"Reset\","
+                + "\"label\":\"Erase All Content\",\"value\":\"\",\"rect\":[0.041,0.5,0.959,0.56],"
+                + "\"clickable\":true,\"scrollable\":false,\"editable\":false,\"enabled\":true,\"selected\":false,\"dangerous\":false}"
+                + "]}\n";
+        AxSnapshot parsed = AxSnapshot.parseJson(wireJson);
+        check(parsed != null, "parsed non-null");
+        check(parsed.seq == 7L && parsed.timestampMs == 1797318362858L, "seq/timestamp");
+        check("com.apple.Preferences".equals(parsed.bundleId), "parsed bundleId");
+        check("设置".equals(parsed.screenTitle), "unicode escape title");
+        check(parsed.nodes.size() == 3 && parsed.rootIds.size() == 1 && parsed.rootIds.get(0) == 1, "parsed tree");
+        AxSnapshot.Node wifi = parsed.node(2);
+        check(wifi != null && "Wi-Fi\n\"HKU\"".equals(wifi.label) && wifi.effectiveClickable(), "escaped wifi label");
+        check(Math.abs(wifi.x1 - 0.041f) < 1e-4f && Math.abs(wifi.y2 - 0.4787f) < 1e-4f, "parsed rect");
+        AxSnapshot.Node reset = parsed.node(3);
+        check(reset != null && reset.isDangerous() && !reset.effectiveClickable() && !reset.effectiveEnabled(),
+                "parsed dangerous node blocked");
+
+        // Malformed inputs fail cleanly without throwing
+        check(AxSnapshot.parseJson(null) == null, "null json");
+        check(AxSnapshot.parseJson("") == null, "empty json");
+        check(AxSnapshot.parseJson("{bad") == null, "truncated json");
+        check(AxSnapshot.parseJson("{\"seq\":1} trailing") == null, "trailing json");
+
         System.out.println("AxSnapshot OK");
     }
 }

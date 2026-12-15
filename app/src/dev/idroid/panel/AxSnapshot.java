@@ -127,6 +127,35 @@ final class AxSnapshot {
         return new int[]{left, top, right, bottom};
     }
 
+    /**
+     * Converts visual normalized coordinates (u, v in 0..1 across the currently displayed
+     * orientation) into iOS portrait digitizer coordinates matching PanelView.mapToPanel().
+     */
+    static float[] mapVisualToDigitizer(float u, float v, int quarterTurns) {
+        float cu = clamp01(u);
+        float cv = clamp01(v);
+        switch (quarterTurns & 3) {
+            case 1:  return new float[]{1f - cv, cu};
+            case 2:  return new float[]{1f - cu, 1f - cv};
+            case 3:  return new float[]{cv, 1f - cu};
+            default: return new float[]{cu, cv};
+        }
+    }
+
+    /**
+     * Parses a JSON snapshot emitted by {@code guest/axbridge/idroid-axbridge}.
+     * Returns {@code null} if the payload is empty or malformed.
+     */
+    static AxSnapshot parseJson(String json) {
+        if (json == null || json.isEmpty()) return null;
+        try {
+            JsonParser p = new JsonParser(json);
+            return p.parseSnapshot();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
     static boolean isDangerousText(String text) {
         if (text == null || text.isEmpty()) return false;
         String lower = text.toLowerCase(Locale.ROOT).trim();
@@ -308,6 +337,306 @@ final class AxSnapshot {
                 if (!bundleId.isEmpty()) return bundleId;
             }
             return "";
+        }
+    }
+
+    /** Minimal zero-dependency JSON parser for AxSnapshot wire payloads (host-JVM testable). */
+    private static final class JsonParser {
+        private final String s;
+        private final int n;
+        private int i;
+
+        JsonParser(String s) {
+            this.s = s;
+            this.n = s.length();
+        }
+
+        AxSnapshot parseSnapshot() {
+            skipWs();
+            if (!consume('{')) return null;
+            long seq = 0L;
+            long timestampMs = 0L;
+            String bundleId = "";
+            String screenTitle = "";
+            List<Node> nodes = new ArrayList<Node>();
+
+            skipWs();
+            if (!peek('}')) {
+                for (;;) {
+                    String key = readString();
+                    skipWs();
+                    expect(':');
+                    if ("seq".equals(key)) {
+                        seq = readLong();
+                    } else if ("timestampMs".equals(key)) {
+                        timestampMs = readLong();
+                    } else if ("bundleId".equals(key)) {
+                        bundleId = readNullableString();
+                    } else if ("screenTitle".equals(key)) {
+                        screenTitle = readNullableString();
+                    } else if ("nodes".equals(key)) {
+                        readNodes(nodes);
+                    } else {
+                        skipValue();
+                    }
+                    skipWs();
+                    if (consume(',')) continue;
+                    break;
+                }
+            }
+            expect('}');
+            skipWs();
+            if (i != n) throw new IllegalArgumentException("trailing JSON");
+            return new AxSnapshot(seq, timestampMs, bundleId, screenTitle, nodes);
+        }
+
+        private void readNodes(List<Node> out) {
+            skipWs();
+            if (consumeNull()) return;
+            expect('[');
+            skipWs();
+            if (!peek(']')) {
+                for (;;) {
+                    Node node = readNode();
+                    if (node != null) out.add(node);
+                    skipWs();
+                    if (consume(',')) continue;
+                    break;
+                }
+            }
+            expect(']');
+        }
+
+        private Node readNode() {
+            skipWs();
+            if (consumeNull()) return null;
+            expect('{');
+            int id = 0;
+            int parentId = 0;
+            int[] children = new int[0];
+            String role = "";
+            String identifier = "";
+            String label = "";
+            String value = "";
+            float x1 = 0f, y1 = 0f, x2 = 0f, y2 = 0f;
+            boolean clickable = false, scrollable = false, editable = false;
+            boolean enabled = true, selected = false, dangerous = false;
+
+            skipWs();
+            if (!peek('}')) {
+                for (;;) {
+                    String key = readString();
+                    skipWs();
+                    expect(':');
+                    if ("id".equals(key)) id = (int) readLong();
+                    else if ("parentId".equals(key)) parentId = (int) readLong();
+                    else if ("children".equals(key)) children = readIntArray();
+                    else if ("role".equals(key)) role = readNullableString();
+                    else if ("identifier".equals(key)) identifier = readNullableString();
+                    else if ("label".equals(key)) label = readNullableString();
+                    else if ("value".equals(key)) value = readNullableString();
+                    else if ("rect".equals(key)) {
+                        float[] r = readFloatArray4();
+                        x1 = r[0]; y1 = r[1]; x2 = r[2]; y2 = r[3];
+                    } else if ("clickable".equals(key)) clickable = readBoolean();
+                    else if ("scrollable".equals(key)) scrollable = readBoolean();
+                    else if ("editable".equals(key)) editable = readBoolean();
+                    else if ("enabled".equals(key)) enabled = readBoolean();
+                    else if ("selected".equals(key)) selected = readBoolean();
+                    else if ("dangerous".equals(key)) dangerous = readBoolean();
+                    else skipValue();
+                    skipWs();
+                    if (consume(',')) continue;
+                    break;
+                }
+            }
+            expect('}');
+            return new Node(id, parentId, children, role, identifier, label, value,
+                    x1, y1, x2, y2, clickable, scrollable, editable, enabled, selected, dangerous);
+        }
+
+        private int[] readIntArray() {
+            skipWs();
+            if (consumeNull()) return new int[0];
+            expect('[');
+            List<Integer> vals = new ArrayList<Integer>();
+            skipWs();
+            if (!peek(']')) {
+                for (;;) {
+                    vals.add((int) readLong());
+                    skipWs();
+                    if (consume(',')) continue;
+                    break;
+                }
+            }
+            expect(']');
+            int[] out = new int[vals.size()];
+            for (int k = 0; k < vals.size(); k++) out[k] = vals.get(k);
+            return out;
+        }
+
+        private float[] readFloatArray4() {
+            skipWs();
+            if (consumeNull()) return new float[4];
+            expect('[');
+            float[] out = new float[4];
+            int idx = 0;
+            skipWs();
+            if (!peek(']')) {
+                for (;;) {
+                    float v = (float) readDouble();
+                    if (idx < 4) out[idx++] = v;
+                    skipWs();
+                    if (consume(',')) continue;
+                    break;
+                }
+            }
+            expect(']');
+            return out;
+        }
+
+        private String readNullableString() {
+            skipWs();
+            if (consumeNull()) return "";
+            return readString();
+        }
+
+        private String readString() {
+            skipWs();
+            expect('"');
+            StringBuilder sb = new StringBuilder();
+            while (i < n) {
+                char c = s.charAt(i++);
+                if (c == '"') return sb.toString();
+                if (c == '\\') {
+                    if (i >= n) throw new IllegalArgumentException("unterminated escape");
+                    char e = s.charAt(i++);
+                    switch (e) {
+                        case '"':  sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/':  sb.append('/'); break;
+                        case 'b':  sb.append('\b'); break;
+                        case 'f':  sb.append('\f'); break;
+                        case 'n':  sb.append('\n'); break;
+                        case 'r':  sb.append('\r'); break;
+                        case 't':  sb.append('\t'); break;
+                        case 'u':
+                            if (i + 4 > n) throw new IllegalArgumentException("bad unicode escape");
+                            int cp = Integer.parseInt(s.substring(i, i + 4), 16);
+                            sb.append((char) cp);
+                            i += 4;
+                            break;
+                        default:
+                            throw new IllegalArgumentException("bad escape: " + e);
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("unterminated string");
+        }
+
+        private long readLong() {
+            String tok = readNumberToken();
+            if (tok.indexOf('.') >= 0 || tok.indexOf('e') >= 0 || tok.indexOf('E') >= 0) {
+                return (long) Double.parseDouble(tok);
+            }
+            return Long.parseLong(tok);
+        }
+
+        private double readDouble() {
+            return Double.parseDouble(readNumberToken());
+        }
+
+        private String readNumberToken() {
+            skipWs();
+            int start = i;
+            if (i < n && s.charAt(i) == '-') i++;
+            while (i < n) {
+                char c = s.charAt(i);
+                if ((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            if (i == start) throw new IllegalArgumentException("expected number at " + start);
+            return s.substring(start, i);
+        }
+
+        private boolean readBoolean() {
+            skipWs();
+            if (s.startsWith("true", i)) { i += 4; return true; }
+            if (s.startsWith("false", i)) { i += 5; return false; }
+            throw new IllegalArgumentException("expected boolean at " + i);
+        }
+
+        private boolean consumeNull() {
+            if (s.startsWith("null", i)) { i += 4; return true; }
+            return false;
+        }
+
+        private void skipValue() {
+            skipWs();
+            if (i >= n) throw new IllegalArgumentException("unexpected EOF");
+            char c = s.charAt(i);
+            if (c == '"') {
+                readString();
+            } else if (c == '{') {
+                i++;
+                skipWs();
+                if (!peek('}')) {
+                    for (;;) {
+                        readString();
+                        skipWs();
+                        expect(':');
+                        skipValue();
+                        skipWs();
+                        if (consume(',')) continue;
+                        break;
+                    }
+                }
+                expect('}');
+            } else if (c == '[') {
+                i++;
+                skipWs();
+                if (!peek(']')) {
+                    for (;;) {
+                        skipValue();
+                        skipWs();
+                        if (consume(',')) continue;
+                        break;
+                    }
+                }
+                expect(']');
+            } else if (c == 't' || c == 'f') {
+                readBoolean();
+            } else if (c == 'n') {
+                if (!consumeNull()) throw new IllegalArgumentException("expected null at " + i);
+            } else {
+                readNumberToken();
+            }
+        }
+
+        private void skipWs() {
+            while (i < n) {
+                char c = s.charAt(i);
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') i++;
+                else break;
+            }
+        }
+
+        private boolean peek(char c) {
+            return i < n && s.charAt(i) == c;
+        }
+
+        private boolean consume(char c) {
+            if (i < n && s.charAt(i) == c) { i++; return true; }
+            return false;
+        }
+
+        private void expect(char c) {
+            if (!consume(c)) throw new IllegalArgumentException("expected '" + c + "' at " + i);
         }
     }
 }
