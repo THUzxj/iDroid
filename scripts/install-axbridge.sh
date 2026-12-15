@@ -11,5 +11,14 @@ if [ ! -f "$B" ]; then
   echo "no axbridge: scripts/build-axbridge.sh has not run" >&2
   exit 1
 fi
-dsh "mkdir -p $D/root/usr/libexec"
-dput "$B" "$D/root/usr/libexec/idroid-axbridge"
+HOME_DIR="$D"
+if [ "${IDROID_TARGET:-shell}" = app ]; then
+  DEV=$(dsh "tr -d '\r\n ' < $D/device 2>/dev/null || true")
+  case "$DEV" in
+    iPad14,1) HOME_DIR="$D/pad" ;;
+    Watch7,1) HOME_DIR="$D/watch" ;;
+    MacBookAir10,1) HOME_DIR="$D/mac" ;;
+  esac
+fi
+dsh "mkdir -p $HOME_DIR/root/usr/libexec"
+dput "$B" "$HOME_DIR/root/usr/libexec/idroid-axbridge"

@@ -137,10 +137,18 @@ def enable_bridge(
 ) -> Dict[str, object]:
     model = _resolve_model(target, serial, device_model)
     p = _paths(target, device_model=model)
-    lines = []
+    lines: List[str] = []
     if mock:
+        # Live and mock modes are mutually exclusive: clear live & guest flags when enabling mock.
+        rm_targets = [p["app_flag"], p["guest_flag"]]
+        if target == "app":
+            for extra_home in ("files", "files/pad", "files/watch"):
+                rm_targets.append(f"{extra_home}/root/private/var/idroid/ax-bridge-enabled")
+        quoted = " ".join(f'"{t}"' for t in dict.fromkeys(rm_targets))
+        lines.append(f"rm -f {quoted}")
         lines.append(f'mkdir -p "$(dirname "{p["mock_flag"]}")" && touch "{p["mock_flag"]}"')
     else:
+        lines.append(f'rm -f "{p["mock_flag"]}"')
         lines.append(f'mkdir -p "$(dirname "{p["app_flag"]}")" && touch "{p["app_flag"]}"')
         lines.append(f'mkdir -p "$(dirname "{p["guest_flag"]}")" && touch "{p["guest_flag"]}"')
     _run_target_sh(target, "\n".join(lines), serial=serial)
@@ -211,10 +219,16 @@ def summarize_android_xml(xml_text: str) -> Dict[str, object]:
 
         if pkg.startswith("dev.idroid.panel"):
             idroid_nodes += 1
-        # Bridged virtual nodes carry `dev.idroid.panel*:id/<sanitized_bundle_id>_...`
-        is_bridged = ":id/" in res_id and (
-            "_apple_" in res_id or "_idroid_" in res_id or res_id.split(":id/", 1)[1].startswith("com_")
-        )
+        # AxSnapshot.Node.viewIdResourceName() formats every bridged virtual node as
+        # `<android_package>:id/<sanitized_bundle_id>__<node_part>` regardless of bundle domain
+        # prefix (com.*, org.*, net.*, io.*, etc.).
+        id_prefix = f"{pkg}:id/"
+        is_bridged = False
+        if pkg.startswith("dev.idroid.panel") and res_id.startswith(id_prefix):
+            entry = res_id[len(id_prefix):]
+            if "__" in entry:
+                bundle_part, node_part = entry.split("__", 1)
+                is_bridged = bool(bundle_part and node_part)
         if is_bridged:
             bridged_ios_nodes += 1
             if is_click:

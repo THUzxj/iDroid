@@ -250,16 +250,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     out_dir.mkdir(parents=True, exist_ok=True)
     prior_state: Optional[Dict[str, object]] = None
-    flags_modified = False
+    prior_model: Optional[str] = None
+    restore_needed = False
     baseline: Optional[Dict[str, object]] = None
     tool_rc = 0
 
     try:
         if args.enable_bridge:
             prior_state = query_status(args.target, serial=args.serial)
-            if not prior_state.get("opt_in_active") or not prior_state.get("guest_flag"):
-                enable_bridge(args.target, serial=args.serial)
-                flags_modified = True
+            prior_model = (
+                str(prior_state.get("device_model", "")) if args.target == "app" else None
+            )
+            needs_change = (
+                not prior_state.get("opt_in_active")
+                or not prior_state.get("guest_flag")
+                or bool(prior_state.get("mock_flag"))
+            )
+            if needs_change:
+                # Arm cleanup before modifying any device flags so partial failures still restore.
+                restore_needed = True
+                enable_bridge(
+                    args.target, serial=args.serial, device_model=prior_model
+                )
 
         if not args.allow_unbridged and (args.enable_bridge or args.tool != "custom"):
             ready, reason = ensure_bridge_ready(args)
@@ -268,7 +280,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 3
             print(f"[explore] {reason}", flush=True)
 
-        baseline = capture_adb_baseline(args.target, serial=args.serial)
+        baseline = capture_adb_baseline(
+            args.target, serial=args.serial, device_model=prior_model
+        )
         (out_dir / "baseline.json").write_text(
             json.dumps(baseline, indent=2) + "\n", encoding="utf-8"
         )
@@ -293,8 +307,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             proc = subprocess.run(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
             tool_rc = proc.returncode
     finally:
-        if flags_modified and not args.keep_enabled and prior_state is not None:
-            restore_flags(args.target, prior_state, serial=args.serial)
+        if restore_needed and not args.keep_enabled and prior_state is not None:
+            restore_flags(
+                args.target, prior_state, serial=args.serial, device_model=prior_model
+            )
 
     # Capture post-run artifacts (best-effort so log oracle always runs).
     capture_screenshot(out_dir / "post-run.png", serial=args.serial)

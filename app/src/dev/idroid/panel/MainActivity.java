@@ -251,8 +251,20 @@ public final class MainActivity extends Activity {
     // Strictly opt-in for developers/automated testing: only the app-private files/ax-bridge
     // (or files/ax-bridge-mock) flag enables the bridge. Exported intent extras are intentionally
     // ignored so external callers cannot toggle test mode, and regular users incur zero overhead.
+    // Mock mode takes precedence over live mode as a safety guard so an offline mock test never
+    // operates the real iOS guest if both flags are present on disk.
     private void applyAccessibilityBridge() {
         if (panel == null) return;
+        if (AxLink.isMockEnabled(this)) {
+            if (axLink != null) {
+                axLink.stop();
+                axLink = null;
+            }
+            if (panel.accessibilityProvider() == null || !panel.accessibilityProvider().isMockMode()) {
+                panel.setAccessibilityProvider(PanelAccessibilityProvider.forPhase0Mock(panel));
+            }
+            return;
+        }
         if (AxLink.isLiveEnabled(this)) {
             if (axLink == null) {
                 final PanelAccessibilityProvider[] holder = new PanelAccessibilityProvider[1];
@@ -270,12 +282,6 @@ public final class MainActivity extends Activity {
         if (axLink != null) {
             axLink.stop();
             axLink = null;
-        }
-        if (AxLink.isMockEnabled(this)) {
-            if (panel.accessibilityProvider() == null || !panel.accessibilityProvider().isMockMode()) {
-                panel.setAccessibilityProvider(PanelAccessibilityProvider.forPhase0Mock(panel));
-            }
-            return;
         }
         if (panel.accessibilityProvider() != null) {
             panel.setAccessibilityProvider(null);

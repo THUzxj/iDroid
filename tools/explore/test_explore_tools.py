@@ -198,8 +198,8 @@ class BridgeCtlAndConfigsTests(unittest.TestCase):
 <?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 <hierarchy rotation="0">
   <node package="dev.idroid.panel" class="android.view.View" resource-id="" text="" content-desc="iOS display" clickable="false" bounds="[0,0][1440,3200]">
-    <node package="dev.idroid.panel" class="android.widget.Button" resource-id="dev.idroid.panel:id/com_apple_Preferences_wifi" text="Wi-Fi" content-desc="Wi-Fi" clickable="true" bounds="[40,400][1400,560]" />
-    <node package="dev.idroid.panel" class="android.widget.TextView" resource-id="dev.idroid.panel:id/com_apple_Preferences_title" text="Settings" content-desc="Settings" clickable="false" bounds="[40,180][600,280]" />
+    <node package="dev.idroid.panel" class="android.widget.Button" resource-id="dev.idroid.panel:id/com_apple_Preferences__wifi" text="Wi-Fi" content-desc="Wi-Fi" clickable="true" bounds="[40,400][1400,560]" />
+    <node package="dev.idroid.panel" class="android.widget.TextView" resource-id="dev.idroid.panel:id/com_apple_Preferences__title" text="Settings" content-desc="Settings" clickable="false" bounds="[40,180][600,280]" />
   </node>
 </hierarchy>
 """
@@ -209,6 +209,49 @@ class BridgeCtlAndConfigsTests(unittest.TestCase):
         self.assertEqual(summary["bridged_ios_nodes"], 2)
         self.assertEqual(summary["bridged_clickable"], 1)
         self.assertEqual(len(summary["samples"]), 2)
+
+    def test_readiness_recognizes_third_party_bundles_and_ignores_android_nodes(self) -> None:
+        xml_third_party = """\
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node package="dev.idroid.panel" class="android.widget.FrameLayout" resource-id="android:id/content" text="" content-desc="" clickable="false" bounds="[0,0][1440,3200]">
+    <node package="dev.idroid.panel" class="android.view.View" resource-id="dev.idroid.panel:id/toolbar_title" text="iDroid" content-desc="" clickable="false" bounds="[0,0][1440,120]" />
+    <node package="com.other.app" class="android.widget.Button" resource-id="com.other.app:id/org_other__btn" text="Other" content-desc="" clickable="true" bounds="[0,0][100,100]" />
+    <node package="dev.idroid.panel" class="android.widget.Button" resource-id="dev.idroid.panel:id/org_example_reader__Edit" text="Edit" content-desc="Edit" clickable="true" bounds="[40,400][400,520]" />
+    <node package="dev.idroid.panel" class="android.widget.Button" resource-id="dev.idroid.panel:id/net_foo_bar__Next_7" text="Next" content-desc="Next" clickable="true" bounds="[40,600][400,720]" />
+  </node>
+</hierarchy>
+"""
+        summary = bridge_ctl.summarize_android_xml(xml_third_party)
+        self.assertEqual(summary["bridged_ios_nodes"], 2)
+        self.assertEqual(summary["bridged_clickable"], 2)
+
+        xml_unbridged = """\
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node package="dev.idroid.panel" class="android.widget.FrameLayout" resource-id="android:id/content" text="" content-desc="" clickable="false" bounds="[0,0][1440,3200]">
+    <node package="dev.idroid.panel" class="android.view.View" resource-id="dev.idroid.panel:id/panel_surface" text="" content-desc="" clickable="false" bounds="[0,0][1440,3200]" />
+  </node>
+</hierarchy>
+"""
+        st_active = {"guest_bin": True, "launchd_job": True, "guest_sock": True}
+        with mock.patch.object(run_explore, "query_status", return_value=st_active), \
+             mock.patch.object(
+                 run_explore,
+                 "dump_android_hierarchy",
+                 return_value=(xml_third_party, bridge_ctl.summarize_android_xml(xml_third_party)),
+             ):
+            ok, reason, _ = run_explore.check_bridge_readiness("app")
+            self.assertTrue(ok, reason)
+
+        with mock.patch.object(run_explore, "query_status", return_value=st_active), \
+             mock.patch.object(
+                 run_explore,
+                 "dump_android_hierarchy",
+                 return_value=(xml_unbridged, bridge_ctl.summarize_android_xml(xml_unbridged)),
+             ):
+            ok, _, _ = run_explore.check_bridge_readiness("app")
+            self.assertFalse(ok)
 
     def test_fastbot_blacklist_valid_json(self) -> None:
         bl_path = EXPLORE_DIR / "configs" / "fastbot-max.widget.black"
@@ -272,8 +315,29 @@ class BridgeCtlAndConfigsTests(unittest.TestCase):
         self.assertIn("files/root/private/var/idroid/ax-bridge-enabled", seen_scripts[0])
         self.assertIn("files/pad/root/private/var/idroid/ax-bridge-enabled", seen_scripts[0])
 
+    def test_enable_live_and_mock_are_mutually_exclusive(self) -> None:
+        scripts: list[str] = []
+
+        def fake_run_sh(target, script, serial=None, timeout=30, check=True):
+            scripts.append(script)
+            return "app_flag=0\nmock_flag=1\nguest_flag=0\nguest_bin=0\nguest_sock=0\nlaunchd_job=0\n"
+
+        with mock.patch.object(bridge_ctl, "_run_target_sh", side_effect=fake_run_sh):
+            bridge_ctl.enable_bridge("app", mock=True, device_model="iPad14,1")
+        self.assertIn('rm -f "files/ax-bridge"', scripts[0])
+        self.assertIn("files/pad/root/private/var/idroid/ax-bridge-enabled", scripts[0])
+        self.assertIn('touch "files/ax-bridge-mock"', scripts[0])
+
+        scripts.clear()
+        with mock.patch.object(bridge_ctl, "_run_target_sh", side_effect=fake_run_sh):
+            bridge_ctl.enable_bridge("app", mock=False, device_model="iPad14,1")
+        self.assertIn('rm -f "files/ax-bridge-mock"', scripts[0])
+        self.assertIn('touch "files/ax-bridge"', scripts[0])
+        self.assertIn('touch "files/pad/root/private/var/idroid/ax-bridge-enabled"', scripts[0])
+
     def test_run_explore_restores_exact_flags_on_readiness_or_baseline_failure(self) -> None:
         prior = {
+            "device_model": "iPad14,1",
             "app_flag": False,
             "mock_flag": True,
             "guest_flag": False,
@@ -292,8 +356,8 @@ class BridgeCtlAndConfigsTests(unittest.TestCase):
                     ["--tool", "custom", "--cmd", "true", "--enable-bridge", "--out", str(out_dir)]
                 )
             self.assertEqual(rc, 3)
-            m_en.assert_called_once()
-            m_restore.assert_called_once_with("app", prior, serial=None)
+            m_en.assert_called_once_with("app", serial=None, device_model="iPad14,1")
+            m_restore.assert_called_once_with("app", prior, serial=None, device_model="iPad14,1")
 
             # Case 2: baseline capture raises -> restore_flags STILL runs in finally.
             with mock.patch.object(run_explore, "query_status", return_value=prior), \
@@ -305,7 +369,17 @@ class BridgeCtlAndConfigsTests(unittest.TestCase):
                     run_explore.main(
                         ["--tool", "custom", "--cmd", "true", "--enable-bridge", "--out", str(out_dir)]
                     )
-            m_restore.assert_called_once_with("app", prior, serial=None)
+            m_restore.assert_called_once_with("app", prior, serial=None, device_model="iPad14,1")
+
+            # Case 3: enable_bridge fails partway through writing flags -> cleanup ALREADY armed.
+            with mock.patch.object(run_explore, "query_status", return_value=prior), \
+                 mock.patch.object(run_explore, "enable_bridge", side_effect=RuntimeError("partial adb drop")), \
+                 mock.patch.object(run_explore, "restore_flags") as m_restore:
+                with self.assertRaises(RuntimeError):
+                    run_explore.main(
+                        ["--tool", "custom", "--cmd", "true", "--enable-bridge", "--out", str(out_dir)]
+                    )
+            m_restore.assert_called_once_with("app", prior, serial=None, device_model="iPad14,1")
 
 
 if __name__ == "__main__":
