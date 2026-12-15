@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Sample Maestro semantic smoke flow against iDroid's opt-in iOS AX bridge.
+# Requires iOS to be booted with ax-bridge opt-in enabled:
+#   python3 tools/explore/bridge_ctl.py enable
+#   python3 tools/explore/run_explore.py --tool maestro --flow tools/explore/configs/maestro-ios-smoke.yaml
+appId: dev.idroid.panel
+---
+- launchApp:
+    clearState: false
+    stopApp: false
+# Verify bridged iOS accessibility nodes are exposed (Settings or SpringBoard).
+- extendedWaitUntil:
+    visible: "Settings|设置|Photos|照片|Safari"
+    timeout: 15000
+- tapOn:
+    text: "Settings|设置"
+    optional: true
+- extendedWaitUntil:
+    visible: "Wi-Fi|无线局域网|General|通用"
+    timeout: 10000
+- tapOn:
+    text: "General|通用"
+    optional: true
+- extendedWaitUntil:
+    visible: "About|关于本机"
+    timeout: 8000
+- takeScreenshot: work/explore/maestro-settings-general

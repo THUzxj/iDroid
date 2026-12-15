@@ -1,0 +1,42 @@
+[
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='Erase All Content and Settings' or @content-desc='Erase All Content and Settings']"
+  },
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='Reset All Settings' or @content-desc='Reset All Settings']"
+  },
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='Sign Out' or @content-desc='Sign Out']"
+  },
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='Delete App' or @content-desc='Delete App']"
+  },
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='Remove App' or @content-desc='Remove App']"
+  },
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='抹掉所有内容和设置' or @content-desc='抹掉所有内容和设置']"
+  },
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='还原所有设置' or @content-desc='还原所有设置']"
+  },
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='退出登录' or @content-desc='退出登录']"
+  },
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='删除 App' or @content-desc='删除 App']"
+  },
+  {
+    "activity": "dev.idroid.panel.MainActivity",
+    "xpath": "//*[@text='移除 App' or @content-desc='移除 App']"
+  }
+]
