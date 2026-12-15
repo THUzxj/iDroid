@@ -39,7 +39,8 @@ and catching iOS/GPU regressions via `ikernel.log` + `gpu-host.log`.
    python3 tools/explore/run_explore.py --tool maestro \
      --flow tools/explore/configs/maestro-ios-smoke.yaml
 
-   # Fastbot exploration (with dangerous-button blacklist)
+   # Fastbot exploration (pushes configs/fastbot-max.widget.black + configs/fastbot-max.config
+   # so destructive iOS controls are blocked and random edge-swipe / AppSwitch fuzzing is off)
    python3 tools/explore/run_explore.py --tool fastbot \
      --minutes 10 --push-fastbot-blacklist
 
