@@ -10,7 +10,13 @@
 - **Fastbot、Kea2、DroidBot** 等自动化探索工具依赖 Android 控件树构建状态图和挑选可交互控件，在无控件树时会退化成盲目随机点击；
 - **Maestro、Mobile MCP、`uiautomator2`** 进入 iOS 后只能退回坐标点按，容易因机型分辨率、留边和界面位置变化而失稳。
 
-本方案的目标是：**在不修改 iOS 固件的前提下，将 iOS 内部无障碍（Accessibility）控件树桥接到 Android 的 `AccessibilityNodeProvider`**，让 Android 生态中主流 UI 测试与探索工具都能直接识别和操作 iOS 内部控件，同时保留仅在测试模式启用的隔离开关。
+本方案的目标是：**在不修改 iOS 固件的前提下，将 iOS 内部无障碍（Accessibility）控件树桥接到 Android 的 `AccessibilityNodeProvider`**，让 Android 生态中主流 UI 测试与探索工具都能直接识别和操作 iOS 内部控件。
+
+> **默认关闭与零性能影响原则（普通用户不可感知）**：
+> 本功能严格面向开发者与自动化测试场景，**普通用户日常使用时默认完全关闭，不产生任何性能、内存或功耗开销**：
+> 1. **iOS 侧零进程、零常驻**：`tools/fwprep/launchd.go` 仅在二进制 `/usr/libexec/idroid-axbridge` **和**显式开启标志 `/private/var/idroid/ax-bridge-enabled` **同时存在**时才向 `launchd.plist` 注册 `dev.idroid.axbridge`（且标志移除后自动清理）。普通用户启动时 `launchd` 根本不会拉起该守护进程；即便进程被误触发，若无开启标志也会在加载任何 AX 框架前直接以状态 0 退出（`KeepAlive: {SuccessfulExit: false}` 不重启），任何 iOS App 都不会加载 `*.axbundle`。
+> 2. **Android 侧零线程、零开销**：`MainActivity` 仅在开发者主动放置开关文件（`files/ax-bridge` / `files/ax-bridge-mock`）或通过测试 Intent 参数（`--ez ax_bridge true` / `--ez ax_bridge_mock true`）启动时，才创建 `AxLink` 线程与 `PanelAccessibilityProvider`。普通用户运行时 `PanelView.accessibilityProvider == null`，不建线程、不开 socket、不挂虚拟控件树，`onFrame` / `onTouchEvent` 只有一次空指针判断，不影响帧率与触控延迟。
+> 3. **只有主动打开才启用**：开发者/测试脚本通过 `adb` 显式打开开关后才生效，测试结束删除开关文件即彻底恢复默认零开销状态。
 
 ## 2. Fastbot / Kea2 / DroidBot 获取控件树的共同机制
 
@@ -89,7 +95,7 @@ iDroid 仓库已经具备实现 iOS 侧采集服务所需的前置条件：
 3. **已有 Guest ↔ Host 通信范式**：`guest/` 下已有 `installer`、`clipboard`、`audio`、`camera`、`dns` 等守护进程，可通过 `ikernel` 虚拟设备（`/dev/idroid-*`）或 Unix socket 与 Android App 通信（参见 `kernel/hostlink.h`）。
 
 #### 采集方式与合规要求
-- **仅测试模式开启**：常规用户启动不启用无障碍，避免所有 App 加载 `*.axbundle` 带来额外内存占用、性能开销或边界 jetsam 变化。仅当收到测试启动参数（例如 `--ax-bridge` 或测试开关）时，由 `guest/axbridge` 调用 `_AXSApplicationAccessibilitySetEnabled(true)`。
+- **严格主动开启，普通用户零开销**：普通用户启动时，`tools/fwprep/launchd.go` 不会在 `launchd.plist` 中注册 `dev.idroid.axbridge`，守护进程不会被拉起，任何 App 都不会加载 `*.axbundle`；即便手动执行 `idroid-axbridge`，在未传 `--enable` 且不存在 `/private/var/idroid/ax-bridge-enabled` 时也会立即以退出码 0 退出，绝不调用 `_AXSApplicationAccessibilitySetEnabled(1)`。只有在开发者主动创建开关文件或通过测试参数启用后，才在 `/private/var/idroid/home-ready` 出现后激活无障碍采集。
 - **洁净室写法**：遵守 `AGENTS.md` / `CONTRIBUTING.md`，仅在运行时通过 `dlopen`、`dlsym`、`NSClassFromString` 和最小 Obj-C `@interface` 前向声明调用 `AXRuntime.framework` / `AccessibilityUtilities.framework`，不从固件提取私有头文件或反编译代码；新源文件头加 `SPDX-License-Identifier: GPL-3.0-or-later`。
 - **抓取内容**：
   - 通过 `AXSpringBoardServer` / `AXElement` 获取当前前台应用的 `pid` 和 `bundleId`（同时解决 [gui-agent-design.md](gui-agent-design.md) 中的“前台 App 识别”问题）。
@@ -275,4 +281,4 @@ Fastbot / DroidBot 默认只能感知 Android 层的 Crash / ANR，无法直接�
 ## 10. 边界说明
 
 - **控件树不能替代视觉判定**：游戏、Metal 自定义画布（如 Notes 墨迹）、相机预览，以及黑屏、花屏、颜色通道错位、纹理缺失等渲染问题不会体现在控件树中。控件树用于大幅提升**定位精度、状态覆盖与工具复用率**，最终测试体系仍需与 [gui-agent-design.md](gui-agent-design.md) 中的日志判定和多模态视觉判定配合使用。
-- **不进入常规用户路径**：该桥接仅作为测试能力开关启用，避免改变普通用户运行时的性能表现或引入额外兼容风险。
+- **严格仅在主动开启时生效，普通用户零性能影响**：对非开发者普通用户，该桥接处于完全关闭状态——`launchd.plist` 不注册 `dev.idroid.axbridge`（零 guest 进程、零 `*.axbundle` 加载、零额外内存/jetsam 压力），Android 侧不创建 `AxLink` 线程与 `PanelAccessibilityProvider`（零 socket、零帧率与触控开销）。只有开发者/自动化测试主动写入开关文件或传入测试启动参数时，相关功能才会激活。

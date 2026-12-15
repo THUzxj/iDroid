@@ -78,7 +78,7 @@ agent 在已经启动的 iDroid 上自动操作 iOS（及 Android 外壳界面�
 ### 4. 边界与待验证风险
 
 - **系统 daemon 依赖**：`tools/fwprep/launchd.go` 当前禁用了 `com.apple.AccessibilityUIServer` 和 `com.apple.accessibility.axassetsd`。`AXRuntime` 查询前台 App 主要走 `backboardd`、`SpringBoard` 和目标 App 自身端口，但需在 iOS 27.2.1 固件上实测是否需要解禁其中某个 daemon，以及 `ikernel` 是否存在缺失的 Mach/MIG 接口（用 `--log missing` 检查）。
-- **性能与行为副作用**：全局开启无障碍会让 App 加载 `*.axbundle` 并增加少量内存/CPU 开销，可能影响性能基准或边界 jetsam 行为。因此应作为**测试模式开关**（例如通过启动参数或运行时触发开启），常规用户路径保持关闭。
+- **默认完全关闭，普通用户零性能影响**：开启无障碍会让 App 加载 `*.axbundle` 并增加少量内存/CPU 开销，可能影响性能基准或边界 jetsam 行为。因此整个桥接做成**严格显式 opt-in 开关**：普通非开发者用户使用时，`fwprep` 不在 `launchd.plist` 注册 `dev.idroid.axbridge`（不拉起进程、不加载 `*.axbundle`），Android 侧也不创建 `AxLink` 与 `PanelAccessibilityProvider`，对帧率、内存与触控零影响；只有开发者/测试主动创建开关文件或传测试参数时才启用。
 - **无法替代视觉判定**：游戏、Metal 自定义画布（如 Notes 墨迹）、相机预览、黑屏/花屏/通道错位等渲染问题不会反映在控件树中，因此最终形态是 **“控件树负责精确定位与状态理解 + 截图与多模态负责视觉缺陷判定”**。
 
 ## 可以复用和借鉴的手机 UI 测试工具

@@ -16,9 +16,14 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Asynchronous client for the guest iOS accessibility bridge ({@code guest/axbridge}).
+ * Strictly opt-in asynchronous client for the guest iOS accessibility bridge ({@code guest/axbridge}).
  *
- * Fetches normalized JSON snapshots over the Unix domain socket at
+ * Disabled by default for regular users: unless a developer/tester explicitly creates the opt-in
+ * flag ({@code files/ax-bridge} or {@code root/private/var/idroid/ax-bridge-enabled}) or launches
+ * with {@code --ez ax_bridge true}, no {@code AxLink} thread, socket, or virtual accessibility
+ * provider is created and normal runtime performance is unaffected.
+ *
+ * When explicitly enabled, fetches normalized JSON snapshots over the Unix domain socket at
  * {@code root/private/var/idroid/ax.sock} on a dedicated background thread so
  * {@link PanelAccessibilityProvider} never blocks the Android main or Binder threads.
  */

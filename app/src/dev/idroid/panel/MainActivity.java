@@ -248,6 +248,9 @@ public final class MainActivity extends Activity {
         applyAccessibilityBridge(intent);
     }
 
+    // Strictly opt-in for developers/automated testing: on normal user runs (no opt-in flag
+    // and no test intent extra), neither AxLink nor PanelAccessibilityProvider is created,
+    // leaving PanelView and runtime performance completely untouched.
     private void applyAccessibilityBridge(android.content.Intent intent) {
         if (panel == null) return;
         if (AxLink.isLiveEnabled(this, intent)) {

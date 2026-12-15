@@ -160,7 +160,8 @@ func TestAxBridgeJob(t *testing.T) {
 	root := t.TempDir()
 	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	daemon := filepath.Join(root, "usr/libexec/idroid-axbridge")
-	for _, file := range []string{cache, daemon} {
+	flag := filepath.Join(root, "private/var/idroid/ax-bridge-enabled")
+	for _, file := range []string{cache, daemon, flag} {
 		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -171,11 +172,36 @@ func TestAxBridgeJob(t *testing.T) {
 	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, installed := range []bool{true, true, false} {
-		if !installed {
-			if err := os.Remove(daemon); err != nil {
+	// 1. Normal user: binary present, opt-in flag absent -> job must NOT be registered.
+	// 2. Developer opt-in: both binary and flag present -> job registered.
+	// 3. Opt-out: flag removed -> job removed from launchd.plist.
+	// 4. Flag present without binary -> job not registered.
+	cases := []struct {
+		name      string
+		hasBinary bool
+		hasFlag   bool
+		wantJob   bool
+	}{
+		{"normal-user-no-flag", true, false, false},
+		{"dev-opt-in", true, true, true},
+		{"dev-opt-in-idempotent", true, true, true},
+		{"dev-opt-out", true, false, false},
+		{"flag-without-binary", false, true, false},
+	}
+	for _, tc := range cases {
+		if tc.hasBinary {
+			if err := os.WriteFile(daemon, nil, 0o755); err != nil {
 				t.Fatal(err)
 			}
+		} else {
+			_ = os.Remove(daemon)
+		}
+		if tc.hasFlag {
+			if err := os.WriteFile(flag, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			_ = os.Remove(flag)
 		}
 		if err := ensureOwnJobs(root); err != nil {
 			t.Fatal(err)
@@ -190,11 +216,11 @@ func TestAxBridgeJob(t *testing.T) {
 		}
 		jobs := doc["LaunchDaemons"].(map[string]any)
 		job, ok := jobs[axBridgeJobKey].(map[string]any)
-		if ok != installed {
-			t.Fatalf("installed=%t: axbridge job %#v", installed, job)
+		if ok != tc.wantJob {
+			t.Fatalf("%s: registered=%t, want %t (job=%#v)", tc.name, ok, tc.wantJob, job)
 		}
-		if installed && !reflect.DeepEqual(job, axBridgeJob()) {
-			t.Fatalf("unexpected axbridge job: %#v", job)
+		if tc.wantJob && !reflect.DeepEqual(job, axBridgeJob()) {
+			t.Fatalf("%s: unexpected axbridge job: %#v", tc.name, job)
 		}
 	}
 }

@@ -1039,9 +1039,12 @@ int main(int argc, char **argv) {
   signal(SIGINT, on_term);
   signal(SIGTERM, on_term);
 
-  // Never touch AX frameworks during early boot; stay dormant until Home Screen is up
-  // and the test flag (or --enable) is set.
+  // Strictly opt-in: if invoked without --enable and without the opt-in flag file, exit
+  // immediately before loading any AX frameworks so regular users incur zero overhead.
   if (!once) {
+    if (!force_enable && access(flag_path, 0) != 0) {
+      return 0;
+    }
     if (wait_home) {
       log_line("waiting for /private/var/idroid/home-ready");
       while (!g_stop && access(DEFAULT_HOME_READY, 0) != 0) {
@@ -1050,10 +1053,10 @@ int main(int argc, char **argv) {
       if (g_stop) return 0;
       log_line("home-ready detected");
     }
-    while (!g_stop && !force_enable && access(flag_path, 0) != 0) {
-      usleep(1000000u);
+    // Re-check opt-in flag in case it was removed during boot.
+    if (!force_enable && access(flag_path, 0) != 0) {
+      return 0;
     }
-    if (g_stop) return 0;
   }
 
   if (delay_ms > 0) usleep((unsigned int)delay_ms * 1000u);

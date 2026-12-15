@@ -613,7 +613,7 @@ func axBridgeJob() map[string]any {
 		"ProgramArguments": []any{"/usr/libexec/idroid-axbridge"},
 		"UserName":         "mobile",
 		"RunAtLoad":        true,
-		"KeepAlive":        true,
+		"KeepAlive":        map[string]any{"SuccessfulExit": false},
 		"ProcessType":      "Background",
 	}
 }
@@ -697,13 +697,17 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, locationJobKey)
 		changed = true
 	}
-	// The accessibility bridge daemon (guest/axbridge), dormant unless enabled for testing.
-	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-axbridge"))
-	if err == nil {
+	// The accessibility bridge daemon (guest/axbridge) is strictly opt-in for developers
+	// and automated testing. On normal user devices (no ax-bridge-enabled flag), the job is
+	// omitted from launchd.plist so launchd never spawns the daemon and iOS apps never load
+	// accessibility bundles.
+	_, binErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-axbridge"))
+	_, flagErr := os.Stat(filepath.Join(root, "private/var/idroid/ax-bridge-enabled"))
+	if binErr == nil && flagErr == nil {
 		job := axBridgeJob()
 		changed = changed || !reflect.DeepEqual(lds[axBridgeJobKey], job)
 		lds[axBridgeJobKey] = job
-	} else if os.IsNotExist(err) && lds[axBridgeJobKey] != nil {
+	} else if lds[axBridgeJobKey] != nil {
 		delete(lds, axBridgeJobKey)
 		changed = true
 	}

@@ -2059,7 +2059,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onTouchEvent(MotionEvent e) {
         if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
-        if (e.getActionMasked() == MotionEvent.ACTION_UP && accessibilityProvider != null) {
+        if (accessibilityProvider != null && e.getActionMasked() == MotionEvent.ACTION_UP) {
             float nx, ny;
             synchronized (lock) {
                 if (screen.width() > 0f && screen.height() > 0f) {
