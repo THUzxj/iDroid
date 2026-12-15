@@ -184,11 +184,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.tool == "fastbot" and args.push_fastbot_blacklist:
             bl = CONFIGS_DIR / "fastbot-max.widget.black"
+            cfg = CONFIGS_DIR / "fastbot-max.config"
             subprocess.run(
                 adb_base_cmd(args.serial) + ["push", str(bl), "/sdcard/max.widget.black"],
                 check=True,
                 timeout=20,
             )
+            if cfg.is_file():
+                subprocess.run(
+                    adb_base_cmd(args.serial) + ["push", str(cfg), "/sdcard/max.config"],
+                    check=True,
+                    timeout=20,
+                )
 
         print(f"[explore] running: {' '.join(shlex.quote(x) for x in cmd)}", flush=True)
         with (out_dir / "tool.log").open("wb") as log_fh:

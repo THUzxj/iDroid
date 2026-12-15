@@ -49,8 +49,8 @@ public final class AxSnapshotTest {
                 "", "Wi-Fi", "On", 0.1f, 0.2f, 0.9f, 0.3f,
                 true, false, false, true, false, false);
         check("android.widget.Switch".equals(toggle.androidClassName()), "switch class");
-        check("dev.idroid.panel:id/com_apple_Preferences__node_11"
-                .equals(toggle.viewIdResourceName("dev.idroid.panel", "com.apple.Preferences")), "fallback id");
+        check("dev.idroid.panel:id/com_apple_Preferences__Wi_Fi_11"
+                .equals(toggle.viewIdResourceName("dev.idroid.panel", "com.apple.Preferences")), "fallback label id");
 
         AxSnapshot.Node label = new AxSnapshot.Node(12, 0, null, AxSnapshot.ROLE_TEXT,
                 "Title", "Settings", "", 0.0f, 0.0f, 0.5f, 0.1f,
@@ -139,6 +139,19 @@ public final class AxSnapshotTest {
         check(AxSnapshot.parseJson("") == null, "empty json");
         check(AxSnapshot.parseJson("{bad") == null, "truncated json");
         check(AxSnapshot.parseJson("{\"seq\":1} trailing") == null, "trailing json");
+
+        // 7. Literal "0" AX identifier fallback produces unique per-node resource IDs
+        AxSnapshot.Node zeroAscii = new AxSnapshot.Node(12, 1, null, AxSnapshot.ROLE_BUTTON,
+                "0", "Safari", "", 0.1f, 0.8f, 0.25f, 0.9f,
+                true, false, false, true, false, false);
+        AxSnapshot.Node zeroCjk = new AxSnapshot.Node(13, 1, null, AxSnapshot.ROLE_BUTTON,
+                "0", "设置", "", 0.3f, 0.8f, 0.45f, 0.9f,
+                true, false, false, true, false, false);
+        String ridAscii = zeroAscii.viewIdResourceName("dev.idroid.panel", "com.apple.springboard");
+        String ridCjk = zeroCjk.viewIdResourceName("dev.idroid.panel", "com.apple.springboard");
+        check("dev.idroid.panel:id/com_apple_springboard__Safari_12".equals(ridAscii), "zero ident ascii: " + ridAscii);
+        check("dev.idroid.panel:id/com_apple_springboard__node_13".equals(ridCjk), "zero ident cjk: " + ridCjk);
+        check(!ridAscii.equals(ridCjk), "distinct ids for siblings with identifier=0");
 
         System.out.println("AxSnapshot OK");
     }

@@ -194,6 +194,11 @@ class BridgeCtlAndConfigsTests(unittest.TestCase):
         self.assertIn("Erase All Content and Settings", xpaths)
         self.assertIn("抹掉所有内容和设置", xpaths)
 
+        cfg_path = EXPLORE_DIR / "configs" / "fastbot-max.config"
+        cfg_text = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("max.fuzzingRate = 0.0D", cfg_text)
+        self.assertIn("max.doAppSwitchFuzzing = 0.0", cfg_text)
+
     def test_run_explore_builds_commands(self) -> None:
         ns = argparse.Namespace(
             serial="e3a1adee",

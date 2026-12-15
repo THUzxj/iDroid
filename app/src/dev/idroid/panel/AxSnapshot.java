@@ -315,7 +315,19 @@ final class AxSnapshot {
             String pkg = (androidPackage == null || androidPackage.isEmpty())
                     ? "dev.idroid.panel" : androidPackage;
             String bundlePart = sanitizeIdPart(bundleId, "ios");
-            String nodePart = sanitizeIdPart(identifier, "node_" + id);
+            String rawIdent = (identifier == null || identifier.isEmpty() || "0".equals(identifier))
+                    ? "" : identifier;
+            String nodePart;
+            if (!rawIdent.isEmpty()) {
+                nodePart = sanitizeIdPart(rawIdent, "node_" + id);
+            } else if (label != null && !label.isEmpty()) {
+                String lbl = sanitizeIdPart(label, "");
+                // Keep unique node id suffix so sibling nodes with identical/non-ASCII labels stay distinct.
+                nodePart = (lbl.isEmpty() || lbl.replace("_", "").isEmpty())
+                        ? "node_" + id : lbl + "_" + id;
+            } else {
+                nodePart = "node_" + id;
+            }
             return pkg + ":id/" + bundlePart + "__" + nodePart;
         }
 

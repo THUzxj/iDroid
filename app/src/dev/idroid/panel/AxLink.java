@@ -35,7 +35,7 @@ final class AxLink {
     private static final String TAG = "iDroidAxLink";
     private static final long MIN_REFRESH_MS = 150;
     private static final long RECONNECT_BACKOFF_MS = 500;
-    private static final int SOCKET_TIMEOUT_MS = 1000;
+    private static final int SOCKET_TIMEOUT_MS = 4000;
     private static final int MAX_PAYLOAD_BYTES = 512 * 1024;
 
     private final File socketPath;

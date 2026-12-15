@@ -197,7 +197,10 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
         info.setVisibleToUser(panel.isShown());
         info.setEnabled(node.effectiveEnabled());
         info.setClickable(node.effectiveClickable());
-        info.setScrollable(node.scrollable);
+        // Keep synthetic full-screen root containers non-scrollable so model-based explorers
+        // (Fastbot) prioritize tapping real iOS controls over full-screen edge drags.
+        boolean exposeScroll = node.scrollable && node.parentId != 0;
+        info.setScrollable(exposeScroll);
         info.setEditable(node.editable);
         info.setFocusable(node.editable || node.effectiveClickable());
         info.setSelected(node.selected);
@@ -210,7 +213,7 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
         if (node.effectiveClickable()) {
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
         }
-        if (node.scrollable) {
+        if (exposeScroll) {
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
         }

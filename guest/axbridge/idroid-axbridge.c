@@ -747,6 +747,8 @@ static void capture_snapshot(uint64_t seq, StrBuf *out) {
 
   void *(*create_sys)(void) = g_axrt ? (void *(*)(void))dlsym(g_axrt, "AXUIElementCreateSystemWide") : NULL;
   void *(*create_app_pid)(int32_t) = g_axrt ? (void *(*)(int32_t))dlsym(g_axrt, "_AXUIElementCreateAppElementWithPid") : NULL;
+  int32_t (*set_timeout)(void *, float) =
+      g_axrt ? (int32_t (*)(void *, float))dlsym(g_axrt, "AXUIElementSetMessagingTimeout") : NULL;
   int32_t (*copy_attr)(void *, int32_t, void **) =
       g_axrt ? (int32_t (*)(void *, int32_t, void **))dlsym(g_axrt, "AXUIElementCopyAttributeValue") : NULL;
   int32_t (*at_pos)(void *, float, float, void **) =
@@ -761,13 +763,14 @@ static void capture_snapshot(uint64_t seq, StrBuf *out) {
   // application PID (attr 1000 often points at SpringBoard's status bar even when another app is up).
   if (create_sys && ax_cls && class_getClassMethod(ax_cls, g_sels.elementWithAXUIElement)) {
     void *sw = create_sys();
+    if (sw && set_timeout) set_timeout(sw, 0.5f);
     int32_t seen_pids[4] = {0, 0, 0, 0};
     int seen_count = 0;
 
     if (sw && at_pos && create_app_pid && get_pid) {
       const float probe_x[3] = {195.0f, 195.0f, 100.0f};
       const float probe_y[3] = {422.0f, 600.0f, 300.0f};
-      for (int p = 0; p < 3 && app_count < 2; ++p) {
+      for (int p = 0; p < 3 && app_count < 1; ++p) {
         void *hit = NULL;
         int32_t hpid = 0;
         if (at_pos(sw, probe_x[p], probe_y[p], &hit) == 0 && hit && get_pid(hit, &hpid) == 0 && hpid > 0) {
@@ -780,6 +783,7 @@ static void capture_snapshot(uint64_t seq, StrBuf *out) {
             if (c->pid == 0) c->pid = hpid;
             void *app_ref = create_app_pid(hpid);
             if (app_ref) {
+              if (set_timeout) set_timeout(app_ref, 0.5f);
               id el = msg_id_u64((id)ax_cls, g_sels.elementWithAXUIElement, (uint64_t)(uintptr_t)app_ref);
               if (el) app_list[app_count++] = el;
             }
@@ -792,6 +796,7 @@ static void capture_snapshot(uint64_t seq, StrBuf *out) {
     if (app_count == 0 && sw && copy_attr) {
       void *focused_ref = NULL;
       if (copy_attr(sw, 1000, &focused_ref) == 0 && focused_ref) {
+        if (set_timeout) set_timeout(focused_ref, 0.5f);
         int32_t fpid = 0;
         if (get_pid && get_pid(focused_ref, &fpid) == 0 && fpid > 0) c->pid = fpid;
         id el = msg_id_u64((id)ax_cls, g_sels.elementWithAXUIElement, (uint64_t)(uintptr_t)focused_ref);
