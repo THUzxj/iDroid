@@ -207,7 +207,7 @@ public final class MainActivity extends Activity {
         }
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        applyAccessibilityBridge(getIntent());
+        applyAccessibilityBridge();
         if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
@@ -245,17 +245,16 @@ public final class MainActivity extends Activity {
         if (hasWindowFocus()) GuestClipboard.onPanelFocus(this);
         Installer.handle(this, intent);
         handleQuickActions(intent);
-        applyAccessibilityBridge(intent);
+        applyAccessibilityBridge();
     }
 
-    // Strictly opt-in for developers/automated testing: on normal user runs (no opt-in flag
-    // and no test intent extra), neither AxLink nor PanelAccessibilityProvider is created,
-    // leaving PanelView and runtime performance completely untouched.
-    private void applyAccessibilityBridge(android.content.Intent intent) {
+    // Strictly opt-in for developers/automated testing: only the app-private files/ax-bridge
+    // (or files/ax-bridge-mock) flag enables the bridge. Exported intent extras are intentionally
+    // ignored so external callers cannot toggle test mode, and regular users incur zero overhead.
+    private void applyAccessibilityBridge() {
         if (panel == null) return;
-        if (AxLink.isLiveEnabled(this, intent)) {
+        if (AxLink.isLiveEnabled(this)) {
             if (axLink == null) {
-                AxLink.ensureGuestFlag(this);
                 final PanelAccessibilityProvider[] holder = new PanelAccessibilityProvider[1];
                 axLink = new AxLink(AxLink.socketFile(this), snap -> {
                     PanelAccessibilityProvider p = holder[0];
@@ -268,10 +267,18 @@ public final class MainActivity extends Activity {
             axLink.start();
             return;
         }
-        boolean mock = new java.io.File(getFilesDir(), "ax-bridge-mock").exists()
-                || (intent != null && intent.getBooleanExtra("ax_bridge_mock", false));
-        if (mock && panel.accessibilityProvider() == null) {
-            panel.setAccessibilityProvider(PanelAccessibilityProvider.forPhase0Mock(panel));
+        if (axLink != null) {
+            axLink.stop();
+            axLink = null;
+        }
+        if (AxLink.isMockEnabled(this)) {
+            if (panel.accessibilityProvider() == null || !panel.accessibilityProvider().isMockMode()) {
+                panel.setAccessibilityProvider(PanelAccessibilityProvider.forPhase0Mock(panel));
+            }
+            return;
+        }
+        if (panel.accessibilityProvider() != null) {
+            panel.setAccessibilityProvider(null);
         }
     }
 

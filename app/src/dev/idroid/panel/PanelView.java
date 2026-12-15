@@ -1659,7 +1659,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         final float u = Math.max(0f, Math.min(1f, nx));
         final float v = Math.max(0f, Math.min(1f, ny));
         PanelAccessibilityProvider ax = accessibilityProvider;
-        if (ax != null) ax.onPanelTap(u, v);
+        if (ax != null) {
+            ax.onPanelTap(u, v);
+            if (ax.isMockMode()) return;  // Mock interactions never touch the real iOS guest.
+        }
         if (!showsIos() || link == null) return;
         int q;
         synchronized (lock) { q = quarterTurns; }
@@ -2059,18 +2062,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onTouchEvent(MotionEvent e) {
         if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
-        if (accessibilityProvider != null && e.getActionMasked() == MotionEvent.ACTION_UP) {
-            float nx, ny;
-            synchronized (lock) {
-                if (screen.width() > 0f && screen.height() > 0f) {
-                    nx = (e.getX() - screen.left) / screen.width();
-                    ny = (e.getY() - screen.top) / screen.height();
-                } else {
-                    nx = getWidth() > 0 ? e.getX() / getWidth() : -1f;
-                    ny = getHeight() > 0 ? e.getY() / getHeight() : -1f;
+        PanelAccessibilityProvider ax = accessibilityProvider;
+        if (ax != null) {
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                float nx, ny;
+                synchronized (lock) {
+                    if (screen.width() > 0f && screen.height() > 0f) {
+                        nx = (e.getX() - screen.left) / screen.width();
+                        ny = (e.getY() - screen.top) / screen.height();
+                    } else {
+                        nx = getWidth() > 0 ? e.getX() / getWidth() : -1f;
+                        ny = getHeight() > 0 ? e.getY() / getHeight() : -1f;
+                    }
                 }
+                ax.onPanelTap(nx, ny);
             }
-            accessibilityProvider.onPanelTap(nx, ny);
+            if (ax.isMockMode()) return true;  // Consume mock gestures without operating real iOS.
         }
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came

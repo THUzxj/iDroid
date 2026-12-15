@@ -58,13 +58,19 @@ final class GuestFiles {
     }
 
     /**
-     * Strictly opt-in UI test bridge: never copies {@code idroid-axbridge} into the guest root
-     * unless the developer/tester explicitly created {@code files/ax-bridge} or
-     * {@code root/private/var/idroid/ax-bridge-enabled}. Regular users pay zero disk or boot cost.
+     * Strictly opt-in UI test bridge: reconciles {@code root/private/var/idroid/ax-bridge-enabled}
+     * against the authoritative app-private {@code files/ax-bridge} flag before {@code fwprep job}
+     * runs. When absent, deletes any stale guest flag so neither phone nor iPad stays opted in
+     * and regular users pay zero disk or boot cost.
      */
     private static void optionalAxBridge(Context c, File root) {
         File guestFlag = new File(root, "private/var/idroid/ax-bridge-enabled");
-        if (!new File(c.getFilesDir(), "ax-bridge").exists() && !guestFlag.exists()) return;
+        if (!AxLink.isLiveEnabled(c)) {
+            if (guestFlag.exists() && !guestFlag.delete()) {
+                Log.w(TAG, "cannot remove stale guest ax-bridge flag: " + guestFlag);
+            }
+            return;
+        }
         if (!guestFlag.exists()) {
             File dir = guestFlag.getParentFile();
             if (dir != null) dir.mkdirs();

@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import android.content.Context;
-import android.content.Intent;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.SystemClock;
@@ -18,23 +17,27 @@ import java.nio.charset.StandardCharsets;
 /**
  * Strictly opt-in asynchronous client for the guest iOS accessibility bridge ({@code guest/axbridge}).
  *
- * Disabled by default for regular users: unless a developer/tester explicitly creates the opt-in
- * flag ({@code files/ax-bridge} or {@code root/private/var/idroid/ax-bridge-enabled}) or launches
- * with {@code --ez ax_bridge true}, no {@code AxLink} thread, socket, or virtual accessibility
- * provider is created and normal runtime performance is unaffected.
+ * Disabled by default for regular users: unless a developer/tester explicitly creates the
+ * authoritative opt-in flag ({@code files/ax-bridge}) in the app's private data directory, no
+ * {@code AxLink} thread, socket, or virtual accessibility provider is created and normal runtime
+ * performance is unaffected.
  *
  * When explicitly enabled, fetches normalized JSON snapshots over the Unix domain socket at
- * {@code root/private/var/idroid/ax.sock} on a dedicated background thread so
+ * {@code <device-home>/root/private/var/idroid/ax.sock} on a dedicated background thread so
  * {@link PanelAccessibilityProvider} never blocks the Android main or Binder threads.
  */
 final class AxLink {
     interface Listener {
+        /** Delivers a newly fetched snapshot, or {@code null} when the bridge disconnects/stalls. */
         void onSnapshot(AxSnapshot snapshot);
     }
 
     private static final String TAG = "iDroidAxLink";
     private static final long MIN_REFRESH_MS = 150;
+    private static final long GPU_FRAME_REFRESH_MS = 500;
+    private static final long PERIODIC_REFRESH_MS = 1500;
     private static final long RECONNECT_BACKOFF_MS = 500;
+    private static final int MAX_CONSECUTIVE_FAILURES = 3;
     private static final int SOCKET_TIMEOUT_MS = 4000;
     private static final int MAX_PAYLOAD_BYTES = 512 * 1024;
 
@@ -47,6 +50,10 @@ final class AxLink {
     private boolean refreshWanted;
     private long nextAllowedAt;
     private long scheduledAt;  // 0 when no delayed refresh is scheduled
+    private long lastFetchAt;
+    private long lastGpuFrames;
+    private int consecutiveFailures;
+    private boolean hasPublishedSnapshot;
     private volatile LocalSocket activeSocket;
 
     AxLink(File socketPath, Listener listener) {
@@ -58,27 +65,22 @@ final class AxLink {
         return new File(Device.current(context).home(context), "root/private/var/idroid/ax.sock");
     }
 
-    static File guestEnableFlag(Context context) {
-        return new File(Device.current(context).home(context), "root/private/var/idroid/ax-bridge-enabled");
+    static File appEnableFlag(Context context) {
+        return new File(context.getFilesDir(), "ax-bridge");
     }
 
-    static boolean isLiveEnabled(Context context, Intent intent) {
-        return new File(context.getFilesDir(), "ax-bridge").exists()
-                || guestEnableFlag(context).exists()
-                || (intent != null && intent.getBooleanExtra("ax_bridge", false));
+    static File appMockFlag(Context context) {
+        return new File(context.getFilesDir(), "ax-bridge-mock");
     }
 
-    /** Creates the guest wake-up flag so a dormant idroid-axbridge starts serving snapshots. */
-    static void ensureGuestFlag(Context context) {
-        File flag = guestEnableFlag(context);
-        if (flag.exists()) return;
-        File dir = flag.getParentFile();
-        if (dir != null) dir.mkdirs();
-        try {
-            flag.createNewFile();
-        } catch (IOException e) {
-            Log.w(TAG, "cannot create guest ax-bridge flag: " + e.getMessage());
-        }
+    /** Authoritative opt-in check: only files/ax-bridge in app-private storage activates live mode. */
+    static boolean isLiveEnabled(Context context) {
+        return appEnableFlag(context).exists();
+    }
+
+    /** Authoritative opt-in check for Phase 0 offline mock mode (never forwards input to iOS). */
+    static boolean isMockEnabled(Context context) {
+        return appMockFlag(context).exists();
     }
 
     synchronized void start() {
@@ -88,6 +90,9 @@ final class AxLink {
             refreshWanted = true;
             scheduledAt = 0L;
             nextAllowedAt = 0L;
+            lastFetchAt = 0L;
+            lastGpuFrames = DisplayLink.frames();
+            consecutiveFailures = 0;
         }
         worker = new Thread(this::runLoop, "iDroidAxLink");
         worker.setDaemon(true);
@@ -142,25 +147,42 @@ final class AxLink {
                 continue;
             }
 
+            long beforeFetch = SystemClock.uptimeMillis();
+            long gpuFrames = DisplayLink.frames();
             synchronized (wake) {
                 refreshWanted = false;
-                if (scheduledAt != 0L && SystemClock.uptimeMillis() >= scheduledAt) {
+                if (scheduledAt != 0L && beforeFetch >= scheduledAt) {
                     scheduledAt = 0L;
                 }
+                lastGpuFrames = gpuFrames;
             }
 
             AxSnapshot snap = fetchOnce();
             long now = SystemClock.uptimeMillis();
             if (snap != null) {
                 synchronized (wake) {
+                    lastFetchAt = now;
                     nextAllowedAt = now + MIN_REFRESH_MS;
+                    consecutiveFailures = 0;
+                    hasPublishedSnapshot = true;
                 }
                 listener.onSnapshot(snap);
             } else {
+                boolean invalidate = false;
                 synchronized (wake) {
+                    lastFetchAt = now;
                     nextAllowedAt = now + RECONNECT_BACKOFF_MS;
-                    // Keep retrying until the guest daemon comes up.
                     if (scheduledAt == 0L) scheduledAt = nextAllowedAt;
+                    consecutiveFailures++;
+                    if (hasPublishedSnapshot
+                            && (!socketPath.exists() || consecutiveFailures >= MAX_CONSECUTIVE_FAILURES)) {
+                        hasPublishedSnapshot = false;
+                        invalidate = true;
+                    }
+                }
+                if (invalidate) {
+                    Log.w(TAG, "clearing stale accessibility snapshot after bridge disconnect");
+                    listener.onSnapshot(null);
                 }
             }
         }
@@ -168,6 +190,7 @@ final class AxLink {
 
     private long computeWaitMs() {
         long now = SystemClock.uptimeMillis();
+        long gpuFrames = DisplayLink.frames();
         synchronized (wake) {
             if (refreshWanted) {
                 return Math.max(0L, nextAllowedAt - now);
@@ -176,8 +199,16 @@ final class AxLink {
                 long due = Math.max(scheduledAt, nextAllowedAt);
                 return Math.max(0L, due - now);
             }
-            // Idle wait until a refresh is requested (or periodic fallback every 1500 ms).
-            return 1500L;
+            if (lastFetchAt == 0L) {
+                return Math.max(0L, nextAllowedAt - now);
+            }
+            // Hardware-rendered frames (DisplayLink) bypass PanelView.onFrame; detect GPU frame
+            // progression via DisplayLink.frames() and also enforce a real periodic fallback deadline.
+            long interval = (gpuFrames != lastGpuFrames) ? GPU_FRAME_REFRESH_MS : PERIODIC_REFRESH_MS;
+            long due = Math.max(lastFetchAt + interval, nextAllowedAt);
+            long remaining = due - now;
+            if (remaining <= 0L) return 0L;
+            return DisplayLink.LOADED ? Math.min(remaining, GPU_FRAME_REFRESH_MS) : remaining;
         }
     }
 

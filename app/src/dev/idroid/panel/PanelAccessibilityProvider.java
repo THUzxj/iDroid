@@ -28,6 +28,7 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
     private static final long STALE_QUERY_MS = 150;
     private static final long FRAME_REFRESH_MS = 500;
     private static final long TAP_SETTLE_MS = 180;
+    private static final long SNAPSHOT_MAX_AGE_MS = 10_000L;
 
     private final PanelView panel;
     private final boolean mockMode;
@@ -67,12 +68,25 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
 
     void setSnapshot(AxSnapshot next) {
         this.snapshot = next;
-        this.lastSnapshotAtMs = SystemClock.uptimeMillis();
+        this.lastSnapshotAtMs = next == null ? 0L : SystemClock.uptimeMillis();
         long nextHash = next == null ? 0L : next.structureHash();
         if (nextHash != lastNotifiedHash) {
             lastNotifiedHash = nextHash;
             notifySubtreeChanged();
         }
+    }
+
+    /** Returns the current snapshot only while it is still fresh (or in offline mock mode). */
+    private AxSnapshot freshSnapshot() {
+        AxSnapshot snap = snapshot;
+        if (snap == null) return null;
+        if (!mockMode) {
+            long ts = lastSnapshotAtMs;
+            if (ts == 0L || SystemClock.uptimeMillis() - ts > SNAPSHOT_MAX_AGE_MS) {
+                return null;
+            }
+        }
+        return snap;
     }
 
     boolean isMockMode() {
@@ -141,10 +155,10 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
 
     @Override
     public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
-        AxSnapshot snap = snapshot;
+        AxSnapshot snap = freshSnapshot();
         if (virtualViewId == HOST_VIEW_ID) {
             if (!mockMode && refreshImmediate != null
-                    && SystemClock.uptimeMillis() - lastSnapshotAtMs >= STALE_QUERY_MS) {
+                    && (snap == null || SystemClock.uptimeMillis() - lastSnapshotAtMs >= STALE_QUERY_MS)) {
                 refreshImmediate.run();
             }
             return createHostNode(snap);
@@ -213,10 +227,8 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
         if (node.effectiveClickable()) {
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
         }
-        if (exposeScroll) {
-            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
-            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
-        }
+        // Gesture-based explorers inspect info.isScrollable(); omit ACTION_SCROLL_* until
+        // performAction implements synthetic drag forwarding for those actions.
         for (int childId : node.children) {
             AxSnapshot.Node child = snap.node(childId);
             if (child != null && projectNodeBounds(child) != null) {
@@ -249,7 +261,7 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
 
     @Override
     public List<AccessibilityNodeInfo> findAccessibilityNodeInfosByText(String text, int virtualViewId) {
-        AxSnapshot snap = snapshot;
+        AxSnapshot snap = freshSnapshot();
         if (snap == null || text == null || text.isEmpty()) return Collections.emptyList();
         String needle = text.toLowerCase(Locale.ROOT);
         List<AccessibilityNodeInfo> matches = new ArrayList<AccessibilityNodeInfo>();
@@ -269,7 +281,7 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
         if (virtualViewId == HOST_VIEW_ID) {
             return panel.performAccessibilityAction(action, arguments);
         }
-        AxSnapshot snap = snapshot;
+        AxSnapshot snap = freshSnapshot();
         if (snap == null) return false;
         AxSnapshot.Node node = snap.node(virtualViewId);
         if (node == null || !node.effectiveEnabled()) return false;
