@@ -582,6 +582,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const axBridgeJobKey = "/System/Library/LaunchDaemons/dev.idroid.axbridge.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -602,6 +603,17 @@ func locationJob() map[string]any {
 		"UserName":         "root",
 		"RunAtLoad":        true,
 		"KeepAlive":        map[string]any{"SuccessfulExit": false},
+		"ProcessType":      "Background",
+	}
+}
+
+func axBridgeJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.axbridge",
+		"ProgramArguments": []any{"/usr/libexec/idroid-axbridge"},
+		"UserName":         "mobile",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
 		"ProcessType":      "Background",
 	}
 }
@@ -683,6 +695,16 @@ func ownJobs(root string, lds map[string]any) bool {
 		lds[locationJobKey] = job
 	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
 		delete(lds, locationJobKey)
+		changed = true
+	}
+	// The accessibility bridge daemon (guest/axbridge), dormant unless enabled for testing.
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-axbridge"))
+	if err == nil {
+		job := axBridgeJob()
+		changed = changed || !reflect.DeepEqual(lds[axBridgeJobKey], job)
+		lds[axBridgeJobKey] = job
+	} else if os.IsNotExist(err) && lds[axBridgeJobKey] != nil {
+		delete(lds, axBridgeJobKey)
 		changed = true
 	}
 	return changed

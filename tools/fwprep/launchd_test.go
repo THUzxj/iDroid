@@ -156,6 +156,49 @@ func TestDNSJob(t *testing.T) {
 	}
 }
 
+func TestAxBridgeJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	daemon := filepath.Join(root, "usr/libexec/idroid-axbridge")
+	for _, file := range []string{cache, daemon} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, installed := range []bool{true, true, false} {
+		if !installed {
+			if err := os.Remove(daemon); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := ensureOwnJobs(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		jobs := doc["LaunchDaemons"].(map[string]any)
+		job, ok := jobs[axBridgeJobKey].(map[string]any)
+		if ok != installed {
+			t.Fatalf("installed=%t: axbridge job %#v", installed, job)
+		}
+		if installed && !reflect.DeepEqual(job, axBridgeJob()) {
+			t.Fatalf("unexpected axbridge job: %#v", job)
+		}
+	}
+}
+
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
 // v7 predates eager chronod, v10 still disabled photoanalysisd, v11 siriactionsd and linkd,
 // v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
