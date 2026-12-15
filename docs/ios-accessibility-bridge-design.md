@@ -248,12 +248,12 @@ Fastbot / DroidBot 默认只能感知 Android 层的 Crash / ANR，无法直接�
 
 | 模块 | 路径 | 职责与说明 |
 | --- | --- | --- |
-| **iOS Guest 采集服务** | `guest/axbridge/idroid-axbridge.m`<br>`guest/axbridge/entitlements.plist` | arm64e Objective-C 测试守护进程（参照 `guest/installer/idroid-installd.m` 的 `dlopen` 洁净室写法）与 ad-hoc 签名 entitlements |
-| **构建与打包脚本** | `scripts/build-axbridge.sh`<br>`scripts/install-axbridge.sh`<br>`scripts/build-apk.sh` | 编译并 `codesign` 到 `build/guest-axbridge/idroid-axbridge`；推送到 `$D/root/usr/libexec/idroid-axbridge` 快速迭代；正式打包时加入 `build-apk.sh` 的 daemon 列表 |
-| **`launchd` 注册** | `tools/fwprep/launchd.go`<br>`tools/fwprep/launchd_test.go` | 仿照 `idroid-installd` / `idroid-dns` 在 `/usr/libexec/idroid-axbridge` 存在时注册 launchd job（前期可用 `fwprep job` 挂单次测试 job）；若实测需要，再调整被禁用的 `AccessibilityUIServer` / `axassetsd` |
-| **内核桥接层（可选）** | 原型期：Data 卷共享 socket/FIFO（零内核改动）<br>正式合入：`kernel/ax.h`、`kernel/ax.cpp`、`kernel/bsd.cpp`、`kernel/proc.cpp`、`kernel/main.cpp` | 原型期可参照 `guest/clipboard/main.m` 直接走共享路径；正式合入参照 `TorchLink` / `BatteryLink` 增加 `--ax-socket` 与 `/dev/idroid-ax`（限制仅 `/usr/libexec/idroid-axbridge` 打开） |
-| **Android App 侧** | `app/src/dev/idroid/panel/AxSnapshot.java`<br>`app/src/dev/idroid/panel/AxLink.java`<br>`app/src/dev/idroid/panel/PanelAccessibilityProvider.java`<br>`app/src/dev/idroid/panel/PanelView.java`<br>`app/src/dev/idroid/panel/MainActivity.java`<br>`app/src/dev/idroid/panel/Kernel.java` | `AxSnapshot` 为纯 Java 不可变快照与映射模型；`AxLink` 负责后台 socket 拉取与缓存；`PanelAccessibilityProvider` 负责 `AccessibilityNodeProvider`、坐标换算与 `performAction`；`PanelView` 挂载 provider 并触发子树变更事件；`MainActivity` / `Kernel` 按测试开关启停 |
-| **单测与宿主机工具** | `tests/host/AxSnapshotTest.java`<br>`tools/explore/`<br>`work/explore/`（git 忽略） | 主机 JVM 单测验证映射、过滤与坐标换算；宿主机 Python 探索/日志监控脚本放 `tools/explore/`；运行产物、截图和 `ui.xml` dump 全部放 `work/explore/` |
+| **iOS Guest 采集服务** | `guest/axbridge/idroid-axbridge.c`<br>`guest/axbridge/entitlements.plist`<br>`guest/axbridge/sign_entitlements.py` | arm64e 可移植 C99 + `dlopen`/`objc_msgSend` 测试守护进程（支持 macOS `xcrun` 与 Linux NDK `clang`/`ld64.lld` 交叉编译）与 XML+DER ad-hoc 签名器 |
+| **构建与打包脚本** | `scripts/build-axbridge.sh`<br>`scripts/install-axbridge.sh`<br>`scripts/build-apk.sh` | 编译并签名到 `build/guest-axbridge/idroid-axbridge`；推送到 `$D/root/usr/libexec/idroid-axbridge` 快速迭代；`build-apk.sh` 可选打包到独立目录 `assets/daemons-opt/`，由 `GuestFiles.java` 仅在主动开启测试开关时安装 |
+| **`launchd` 注册** | `tools/fwprep/launchd.go`<br>`tools/fwprep/launchd_test.go` | 仅当 `/usr/libexec/idroid-axbridge` 与 `/private/var/idroid/ax-bridge-enabled` 同时存在时注册 `dev.idroid.axbridge`（`KeepAlive: {SuccessfulExit: false}`）；普通用户默认完全不注册 |
+| **跨侧传输通道** | 共享 Unix domain socket：`root/private/var/idroid/ax.sock`（零内核改动） | 直接复用 guest Data 卷与 Android App 共享目录，无需改动 `kernel/` |
+| **Android App 侧** | `app/src/dev/idroid/panel/AxSnapshot.java`<br>`app/src/dev/idroid/panel/AxLink.java`<br>`app/src/dev/idroid/panel/PanelAccessibilityProvider.java`<br>`app/src/dev/idroid/panel/PanelView.java`<br>`app/src/dev/idroid/panel/MainActivity.java`<br>`app/src/dev/idroid/panel/GuestFiles.java` | `AxSnapshot` 为纯 Java 不可变快照、JSON 解析与坐标旋转映射模型；`AxLink` 负责后台 socket 拉取与节流；`PanelAccessibilityProvider` 负责 `AccessibilityNodeProvider` 与 `ACTION_CLICK`；`GuestFiles` / `MainActivity` / `PanelView` 严格按 opt-in 开关启停 |
+| **单测与宿主机工具** | `tests/host/AxSnapshotTest.java`<br>`tools/explore/log_oracle.py`<br>`tools/explore/bridge_ctl.py`<br>`tools/explore/run_explore.py`<br>`tools/explore/configs/*`<br>`tools/explore/test_explore_tools.py`<br>`work/explore/`（git 忽略） | 主机 JVM 单测验证映射、过滤、JSON 解析与坐标换算；宿主机 Python 套件提供 `ikernel.log` + `gpu-host.log` 增量日志判定与证据归档、设备开关控制、Fastbot/Kea2/Maestro 统一驱动与安全黑名单模板；运行产物全部放 git 忽略的 `work/explore/` |
 
 ## 8. 分阶段验证与落地计划
 
@@ -266,12 +266,13 @@ Fastbot / DroidBot 默认只能感知 Android 层的 Crash / ANR，无法直接�
 
 ## 9. 已验证发现与待验证技术风险
 
-### Phase 0 / Phase 1 / Phase 2 实测已确认（Xiaomi 13 Ultra，iOS 27.2.1）
+### Phase 0 / Phase 1 / Phase 2 / Phase 3 实测已确认（Xiaomi 13 Ultra，iOS 27.2.1）
 1. **无需解禁 `AccessibilityUIServer` / `axassetsd`**：保持 `tools/fwprep/launchd.go` 原有禁用列表即可，`com.apple.iphone.axserver-systemwide`、`AXSpringBoardServer`、`AXBackBoardServer` 均正常在线，实测可稳定导出 `com.apple.springboard`（133 节点）、`com.apple.Preferences`（103 节点）、`com.apple.mobileslideshow`（81 节点）、`com.apple.mobilesafari`（56 节点）的真实控件树与前台 `bundleId`，未见新增 jetsam 或崩溃。
 2. **DER 权限块为刚需**：iOS 27 `backboardd` / `SpringBoard` 通过 `csops(16)` 读取 DER 编码权限（`0xFADE7172`，外层 `0x70` + 字典标签 `0xB0` + 布尔真值 `0xFF`），仅写 XML（`0xFADE7171`）会返回 `-25211`（`kAXErrorAPIDisabled`）。
 3. **运行身份与启动时机**：`idroid-axbridge` 需以 `UserName: mobile` 运行，且须等待 `/private/var/idroid/home-ready` 出现后再加载无障碍框架并开启 `_AXSApplicationAccessibilitySetEnabled(1)`，避免与早期启动阶段竞争。
 4. **前台 App 识别方式**：iOS 27 上 system-wide 属性 `1000` 经常指向 `SpringBoard` 状态栏，需优先使用 `AXUIElementCopyElementAtPosition` 命中屏幕中心点获取前台进程 PID，再通过 `_AXUIElementCreateAppElementWithPid` + `+[AXElement elementWithAXUIElement:]` 遍历完整 `children` 树。
 5. **Android 侧 `AxLink` 异步 Unix socket 通道已验证**：`AxLink.java` 通过 `LocalSocket`（`Namespace.FILESYSTEM`）异步拉取快照、零依赖 `AxSnapshot.parseJson()` 解析并驱动 `PanelAccessibilityProvider`，实测 `adb shell uiautomator dump` 完整呈现 103 个 iOS 设置节点，点击后 180 ms 节流刷新并触发 `TYPE_WINDOW_CONTENT_CHANGED`，即时切换至 81 个 iOS 照片节点；`PanelView.tapNormalized()` 已按 `quarterTurns` 校准旋转映射。
+6. **Phase 3 可选打包与宿主机探索套件已落地验证**：`scripts/build-apk.sh` 将可选构建出的 `idroid-axbridge` 放入独立 `assets/daemons-opt/`，`GuestFiles.java` 仅在测试开关存在时安装；`tools/explore/{log_oracle.py,bridge_ctl.py,run_explore.py}` 与 `configs/`（Fastbot 黑名单、Maestro smoke flow、Kea2 属性测试模板）已在 Xiaomi 13 Ultra 实机验证——`bridge_ctl.py` 可无残留启停测试开关，`log_oracle.py --adb --target app` 实测扫描 1.16 MB 真实 `ikernel.log` + `gpu-host.log` 并自动按去 ASLR/UUID 签名去重归档，`run_explore.py` 跑通基线记录 → 工具执行 → 截图 + `uiautomator dump` → 增量日志判定全链路。
 
 ### 仍待后续阶段验证的风险
 1. **开启无障碍的长期副作用**：需在 Phase 2/3 长时间探索中评估全局开启 `_AXSApplicationAccessibilitySetEnabled(1)` 对重型三方 App / WebKit 内存占用和帧率的影响，确保测试开关关闭时零开销。
