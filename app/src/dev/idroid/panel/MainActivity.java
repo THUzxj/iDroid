@@ -206,6 +206,7 @@ public final class MainActivity extends Activity {
         }
         link = new PanelLink(panel, this);
         panel.setLink(link);
+        applyAccessibilityBridge(getIntent());
         if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
@@ -243,6 +244,16 @@ public final class MainActivity extends Activity {
         if (hasWindowFocus()) GuestClipboard.onPanelFocus(this);
         Installer.handle(this, intent);
         handleQuickActions(intent);
+        applyAccessibilityBridge(intent);
+    }
+
+    private void applyAccessibilityBridge(android.content.Intent intent) {
+        if (panel == null) return;
+        boolean mock = new java.io.File(getFilesDir(), "ax-bridge-mock").exists()
+                || (intent != null && intent.getBooleanExtra("ax_bridge_mock", false));
+        if (mock && panel.accessibilityProvider() == null) {
+            panel.setAccessibilityProvider(PanelAccessibilityProvider.forPhase0Mock(panel));
+        }
     }
 
     private void handleQuickActions(android.content.Intent intent) {

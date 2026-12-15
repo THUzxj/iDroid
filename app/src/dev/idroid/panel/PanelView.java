@@ -243,6 +243,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile boolean failed;  // the boot ended: the word and its reason are the screen, and the layer is hidden
     private final Object drawLock = new Object();  // one drawing at a time: the link's thread, the main one, a boot's
     private PanelLink link;
+    private PanelAccessibilityProvider accessibilityProvider;
 
     private final BootAnimation animation = new BootAnimation();
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
@@ -361,6 +362,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (link != null) link.setDisplayQuarterTurns(q);
         onConnection(link, false);
+    }
+
+    /** Attaches or clears the virtual accessibility tree provider (test mode only). */
+    void setAccessibilityProvider(PanelAccessibilityProvider provider) {
+        this.accessibilityProvider = provider;
+        setImportantForAccessibility(provider != null
+                ? IMPORTANT_FOR_ACCESSIBILITY_YES : IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        if (provider != null) provider.notifySubtreeChanged();
+    }
+
+    PanelAccessibilityProvider accessibilityProvider() {
+        return accessibilityProvider;
+    }
+
+    @Override
+    public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
+        return accessibilityProvider != null ? accessibilityProvider : super.getAccessibilityNodeProvider();
     }
 
     /**
@@ -719,6 +737,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         placeLayer();
         Runnable told = onLayout;
         if (told != null) post(told);
+        PanelAccessibilityProvider ax = accessibilityProvider;
+        if (ax != null) ax.notifySubtreeChanged();
     }
 
     /**
@@ -1628,6 +1648,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** A finger slot held by the back swipe, not by a pointer. */
     private static final int SYNTHETIC = -2;
+    /** A finger slot held by an accessibility ACTION_CLICK tap. */
+    private static final int SYNTHETIC_AX = -3;
+    private static final long AX_TAP_HOLD_MS = 80;
+
+    /** Dispatches a synthetic tap at normalized panel coordinates (0..1). */
+    void tapNormalized(float nx, float ny) {
+        final float x = Math.max(0f, Math.min(1f, nx));
+        final float y = Math.max(0f, Math.min(1f, ny));
+        PanelAccessibilityProvider ax = accessibilityProvider;
+        if (ax != null) ax.onPanelTap(x, y);
+        if (!showsIos() || link == null) return;
+        Runnable run = () -> {
+            if (!showsIos() || link == null) return;
+            final int f = fingerOf(SYNTHETIC_AX, true);
+            if (f < 0) return;
+            fingerX[f] = x;
+            fingerY[f] = y;
+            long now = SystemClock.uptimeMillis() * 1000000L;
+            link.touch(now, f, PanelLink.DOWN, x, y, false);
+            postDelayed(() -> {
+                if (pointerOfFinger[f] == SYNTHETIC_AX) {
+                    if (link != null) link.touch(SystemClock.uptimeMillis() * 1000000L, f, PanelLink.UP, x, y, false);
+                    pointerOfFinger[f] = -1;
+                }
+            }, AX_TAP_HOLD_MS);
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) run.run();
+        else post(run);
+    }
     /** Where a committed back's finger leaves the glass, at least: past iOS's halfway. */
     private static final float BACK_COMMIT_X = 0.6f;
     private static final int BACK_END_STEPS = 4;
@@ -2003,6 +2052,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onTouchEvent(MotionEvent e) {
         if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
+        if (e.getActionMasked() == MotionEvent.ACTION_UP && accessibilityProvider != null) {
+            float nx, ny;
+            synchronized (lock) {
+                if (screen.width() > 0f && screen.height() > 0f) {
+                    nx = (e.getX() - screen.left) / screen.width();
+                    ny = (e.getY() - screen.top) / screen.height();
+                } else {
+                    nx = getWidth() > 0 ? e.getX() / getWidth() : -1f;
+                    ny = getHeight() > 0 ? e.getY() / getHeight() : -1f;
+                }
+            }
+            accessibilityProvider.onPanelTap(nx, ny);
+        }
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
             synchronized (lock) {
@@ -2021,7 +2083,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private boolean touch(MotionEvent e) {
-        if (link == null) return false;
+        if (link == null) return accessibilityProvider != null && accessibilityProvider.isMockMode();
         int action = e.getActionMasked();
         synchronized (lock) {
             if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
