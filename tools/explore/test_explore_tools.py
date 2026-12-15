@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 EXPLORE_DIR = Path(__file__).resolve().parent
 if str(EXPLORE_DIR) not in sys.path:
@@ -94,6 +95,29 @@ class LogOracleTests(unittest.TestCase):
         self.assertEqual(len(report.findings), 1)
         self.assertEqual(report.findings[0].count, 2)
         self.assertIn("UUID", report.findings[0].signature)
+
+    def test_target_log_paths_for_phone_ipad_and_shell(self) -> None:
+        self.assertEqual(
+            log_oracle._remote_log_paths("app", ""),
+            ("files/ikernel.log", "files/gpu-host.log"),
+        )
+        self.assertEqual(
+            log_oracle._remote_log_paths("app", "iPad14,1"),
+            ("files/pad/ikernel.log", "files/pad/gpu-host.log"),
+        )
+        self.assertEqual(
+            log_oracle._remote_log_paths("shell"),
+            ("/data/local/tmp/idroid/boot.log", "/data/local/tmp/idroid-gpu/host.log"),
+        )
+
+    def test_missing_required_log_fails_oracle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist.log"
+            rc = log_oracle.main(["--ikernel-log", str(missing), "--json"])
+            self.assertEqual(rc, 2)
+        rep = log_oracle.analyze_logs("", "", missing_logs=["/data/local/tmp/idroid/boot.log"])
+        self.assertTrue(rep.has_failures())
+        self.assertIn("Unavailable required logs", log_oracle.render_markdown(rep))
 
     def test_baseline_diff_and_rotation_and_evidence_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -230,6 +254,58 @@ class BridgeCtlAndConfigsTests(unittest.TestCase):
         import kea2_ios_properties  # noqa: E402
 
         self.assertTrue(hasattr(kea2_ios_properties, "IDroidPhotosProperties"))
+
+    def test_ipad_paths_and_cross_profile_disable(self) -> None:
+        ipad_paths = bridge_ctl._paths("app", device_model="iPad14,1")
+        self.assertEqual(ipad_paths["guest_flag"], "files/pad/root/private/var/idroid/ax-bridge-enabled")
+        self.assertEqual(ipad_paths["guest_sock"], "files/pad/root/private/var/idroid/ax.sock")
+
+        seen_scripts = []
+
+        def fake_run_sh(target, script, serial=None, timeout=30, check=True):
+            seen_scripts.append(script)
+            return "app_flag=0\nmock_flag=0\nguest_flag=0\nguest_bin=0\nguest_sock=0\nlaunchd_job=0\n"
+
+        with mock.patch.object(bridge_ctl, "_run_target_sh", side_effect=fake_run_sh):
+            st = bridge_ctl.disable_bridge("app", device_model="iPad14,1")
+        self.assertFalse(st["opt_in_active"])
+        self.assertIn("files/root/private/var/idroid/ax-bridge-enabled", seen_scripts[0])
+        self.assertIn("files/pad/root/private/var/idroid/ax-bridge-enabled", seen_scripts[0])
+
+    def test_run_explore_restores_exact_flags_on_readiness_or_baseline_failure(self) -> None:
+        prior = {
+            "app_flag": False,
+            "mock_flag": True,
+            "guest_flag": False,
+            "guest_bin": True,
+            "guest_sock": False,
+            "launchd_job": False,
+            "opt_in_active": False,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "run"
+            # Case 1: bridge not ready -> exit 3 AND restore_flags called with prior (mock_flag=True preserved).
+            with mock.patch.object(run_explore, "query_status", return_value=prior), \
+                 mock.patch.object(run_explore, "enable_bridge") as m_en, \
+                 mock.patch.object(run_explore, "restore_flags") as m_restore:
+                rc = run_explore.main(
+                    ["--tool", "custom", "--cmd", "true", "--enable-bridge", "--out", str(out_dir)]
+                )
+            self.assertEqual(rc, 3)
+            m_en.assert_called_once()
+            m_restore.assert_called_once_with("app", prior, serial=None)
+
+            # Case 2: baseline capture raises -> restore_flags STILL runs in finally.
+            with mock.patch.object(run_explore, "query_status", return_value=prior), \
+                 mock.patch.object(run_explore, "enable_bridge"), \
+                 mock.patch.object(run_explore, "ensure_bridge_ready", return_value=(True, "ok")), \
+                 mock.patch.object(run_explore, "capture_adb_baseline", side_effect=RuntimeError("adb lost")), \
+                 mock.patch.object(run_explore, "restore_flags") as m_restore:
+                with self.assertRaises(RuntimeError):
+                    run_explore.main(
+                        ["--tool", "custom", "--cmd", "true", "--enable-bridge", "--out", str(out_dir)]
+                    )
+            m_restore.assert_called_once_with("app", prior, serial=None)
 
 
 if __name__ == "__main__":

@@ -57,17 +57,25 @@ class IDroidPhotosProperties:
         self._baseline = capture_adb_baseline(self.target, serial=self.serial)
 
     def _assert_no_new_faults(self) -> None:
-        ik_path, gpu_path = _remote_log_paths(self.target)
-        ik_text, ik_bytes = adb_read_from_offset(
-            self.target, ik_path, offset=self._baseline["ikernel_offset"], serial=self.serial
+        model = str(self._baseline.get("device_model", "")) if self.target == "app" else ""
+        ik_path, gpu_path = _remote_log_paths(self.target, device_model=model)
+        ik_text, ik_bytes, ik_exists = adb_read_from_offset(
+            self.target,
+            ik_path,
+            offset=int(self._baseline.get("ikernel_offset", 0)),
+            serial=self.serial,
         )
-        gpu_text, gpu_bytes = adb_read_from_offset(
-            self.target, gpu_path, offset=self._baseline["gpu_offset"], serial=self.serial
+        gpu_text, gpu_bytes, _gpu_exists = adb_read_from_offset(
+            self.target,
+            gpu_path,
+            offset=int(self._baseline.get("gpu_offset", 0)),
+            serial=self.serial,
         )
-        report = analyze_logs(ik_text, gpu_text, ik_bytes, gpu_bytes)
+        missing = [] if ik_exists else [ik_path]
+        report = analyze_logs(ik_text, gpu_text, ik_bytes, gpu_bytes, missing_logs=missing)
         assert not report.has_failures(), (
             f"iDroid log oracle detected {report.fatal_count} fatal / "
-            f"{report.error_count} error findings: "
+            f"{report.error_count} error / {len(report.missing_logs)} missing-log findings: "
             + "; ".join(f"{f.kind}:{f.summary}" for f in report.findings[:5])
         )
         # Advance baseline after passing check so each step checks incremental faults.

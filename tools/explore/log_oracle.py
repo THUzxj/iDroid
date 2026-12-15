@@ -190,6 +190,7 @@ class OracleReport:
     library_messages: Dict[str, int]
     ikernel_bytes_scanned: int = 0
     gpu_bytes_scanned: int = 0
+    missing_logs: List[str] = dataclasses.field(default_factory=list)
 
     @property
     def fatal_count(self) -> int:
@@ -204,7 +205,7 @@ class OracleReport:
         return sum(f.count for f in self.findings if f.severity == "warning")
 
     def has_failures(self, fail_on_warning: bool = False) -> bool:
-        if self.fatal_count > 0 or self.error_count > 0:
+        if self.missing_logs or self.fatal_count > 0 or self.error_count > 0:
             return True
         return fail_on_warning and self.warning_count > 0
 
@@ -217,6 +218,7 @@ class OracleReport:
                 "warning": self.warning_count,
                 "ikernel_bytes_scanned": self.ikernel_bytes_scanned,
                 "gpu_bytes_scanned": self.gpu_bytes_scanned,
+                "missing_logs": list(self.missing_logs),
             },
             "findings": [f.to_dict() for f in self.findings],
             "library_messages": dict(
@@ -394,6 +396,7 @@ def analyze_logs(
     gpu_text: str = "",
     ikernel_bytes: int = 0,
     gpu_bytes: int = 0,
+    missing_logs: Optional[Sequence[str]] = None,
 ) -> OracleReport:
     bucket: Dict[str, Finding] = {}
     lib_msgs: Dict[str, int] = {}
@@ -412,6 +415,7 @@ def analyze_logs(
         library_messages=lib_msgs,
         ikernel_bytes_scanned=ikernel_bytes or len(ikernel_text.encode("utf-8", errors="ignore")),
         gpu_bytes_scanned=gpu_bytes or len(gpu_text.encode("utf-8", errors="ignore")),
+        missing_logs=list(missing_logs or ()),
     )
 
 
@@ -435,48 +439,109 @@ def _adb_shell(args: Sequence[str], serial: Optional[str] = None, timeout: int =
     return res.stdout
 
 
-def _remote_log_paths(target: str) -> Tuple[str, str]:
+# Device model -> subdirectory under files/ (matches app/.../Device.java).
+DEVICE_HOME_SUBDIRS: Dict[str, str] = {
+    "": "",
+    "iPhone14,7": "",
+    "iPad14,1": "pad",
+    "Watch7,1": "watch",
+    "MacBookAir10,1": "mac",
+}
+
+
+def resolve_app_home(device_model: Optional[str] = None) -> str:
+    """Return app-relative guest home dir ('files' for iPhone, 'files/pad' for iPad, etc.)."""
+    key = (device_model or "").strip()
+    sub = DEVICE_HOME_SUBDIRS.get(key, "")
+    return f"files/{sub}" if sub else "files"
+
+
+def detect_app_device(serial: Optional[str] = None) -> str:
+    """Read files/device from dev.idroid.panel (empty string means default iPhone)."""
+    try:
+        raw = _adb_shell(
+            ["run-as dev.idroid.panel sh -c 'cat files/device 2>/dev/null || true'"],
+            serial=serial,
+            timeout=15,
+        )
+        return raw.decode("utf-8", errors="replace").strip()
+    except RuntimeError:
+        return ""
+
+
+def _remote_log_paths(target: str, device_model: Optional[str] = None) -> Tuple[str, str]:
     if target == "app":
-        return "files/ikernel.log", "files/gpu-host.log"
-    return "/data/local/tmp/idroid/ikernel.log", "/data/local/tmp/idroid/gpu-host.log"
+        home = resolve_app_home(device_model)
+        return f"{home}/ikernel.log", f"{home}/gpu-host.log"
+    # Shell target follows scripts/boot.sh (boot.log) and scripts/boot-gpu.sh (idroid-gpu/host.log).
+    return "/data/local/tmp/idroid/boot.log", "/data/local/tmp/idroid-gpu/host.log"
+
+
+def adb_file_info(target: str, path: str, serial: Optional[str] = None) -> Tuple[bool, int]:
+    """Return (exists, byte_size) for a remote log file."""
+    if target == "app":
+        shell_cmd = (
+            f"run-as dev.idroid.panel sh -c "
+            f"'if [ -f \"{path}\" ]; then printf \"1 \"; wc -c < \"{path}\"; else echo \"0 0\"; fi'"
+        )
+    else:
+        shell_cmd = (
+            f"if [ -f \"{path}\" ]; then printf '1 '; wc -c < \"{path}\"; else echo '0 0'; fi"
+        )
+    out = _adb_shell([shell_cmd], serial=serial).decode("utf-8", errors="replace").strip()
+    parts = out.split()
+    if len(parts) >= 2 and parts[0] == "1":
+        try:
+            return True, int(parts[1])
+        except ValueError:
+            return True, 0
+    return False, 0
 
 
 def adb_file_size(target: str, path: str, serial: Optional[str] = None) -> int:
-    if target == "app":
-        shell_cmd = f"run-as dev.idroid.panel sh -c 'wc -c < {path} 2>/dev/null || echo 0'"
-    else:
-        shell_cmd = f"wc -c < {path} 2>/dev/null || echo 0"
-    out = _adb_shell([shell_cmd], serial=serial).decode("utf-8", errors="replace").strip()
-    try:
-        return int(out.split()[-1])
-    except (ValueError, IndexError):
-        return 0
+    _, size = adb_file_info(target, path, serial=serial)
+    return size
 
 
 def adb_read_from_offset(
     target: str, path: str, offset: int = 0, serial: Optional[str] = None
-) -> Tuple[str, int]:
-    size = adb_file_size(target, path, serial=serial)
+) -> Tuple[str, int, bool]:
+    exists, size = adb_file_info(target, path, serial=serial)
+    if not exists:
+        return "", 0, False
     if size <= 0:
-        return "", 0
+        return "", 0, True
     start = offset if 0 <= offset <= size else 0
     if start >= size:
-        return "", 0
+        return "", 0, True
     # tail -c +N is 1-indexed and works in Android toybox.
     byte_pos = start + 1
     if target == "app":
-        shell_cmd = f"run-as dev.idroid.panel sh -c 'tail -c +{byte_pos} {path} 2>/dev/null'"
+        shell_cmd = f"run-as dev.idroid.panel sh -c 'tail -c +{byte_pos} \"{path}\" 2>/dev/null'"
     else:
-        shell_cmd = f"tail -c +{byte_pos} {path} 2>/dev/null"
+        shell_cmd = f"tail -c +{byte_pos} \"{path}\" 2>/dev/null"
     raw = _adb_shell([shell_cmd], serial=serial, timeout=60)
-    return raw.decode("utf-8", errors="replace"), len(raw)
+    return raw.decode("utf-8", errors="replace"), len(raw), True
 
 
-def capture_adb_baseline(target: str, serial: Optional[str] = None) -> Dict[str, int]:
-    ik_path, gpu_path = _remote_log_paths(target)
+def capture_adb_baseline(
+    target: str, serial: Optional[str] = None, device_model: Optional[str] = None
+) -> Dict[str, object]:
+    model = device_model if device_model is not None else (
+        detect_app_device(serial=serial) if target == "app" else ""
+    )
+    ik_path, gpu_path = _remote_log_paths(target, device_model=model)
+    ik_exists, ik_size = adb_file_info(target, ik_path, serial=serial)
+    gpu_exists, gpu_size = adb_file_info(target, gpu_path, serial=serial)
     return {
-        "ikernel_offset": adb_file_size(target, ik_path, serial=serial),
-        "gpu_offset": adb_file_size(target, gpu_path, serial=serial),
+        "target": target,
+        "device_model": model,
+        "ikernel_path": ik_path,
+        "gpu_path": gpu_path,
+        "ikernel_exists": ik_exists,
+        "gpu_exists": gpu_exists,
+        "ikernel_offset": ik_size,
+        "gpu_offset": gpu_size,
     }
 
 
@@ -492,8 +557,16 @@ def render_markdown(report: OracleReport) -> str:
         f"**{report.warning_count}** warning ({len(report.findings)} unique signatures)",
         "",
     ]
+    if report.missing_logs:
+        lines.append(
+            "- **Unavailable required logs:** "
+            + ", ".join(f"`{p}`" for p in report.missing_logs)
+        )
     if not report.findings:
-        lines.append("No faults, aborts, jetsam kills, or GPU refusals detected.")
+        if report.missing_logs:
+            lines.append("Scan incomplete because one or more required log files were not found.")
+        else:
+            lines.append("No faults, aborts, jetsam kills, or GPU refusals detected.")
     else:
         lines.append("| Severity | Kind | Count | Program | Summary |")
         lines.append("| --- | --- | ---: | --- | --- |")
@@ -603,18 +676,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ik_offset = int(data.get("ikernel_offset", 0))
         gpu_offset = int(data.get("gpu_offset", 0))
 
+    missing_logs: List[str] = []
     if args.adb:
-        ik_path, gpu_path = _remote_log_paths(args.target)
-        ik_text, ik_bytes = adb_read_from_offset(
+        model = detect_app_device(serial=args.serial) if args.target == "app" else ""
+        ik_path, gpu_path = _remote_log_paths(args.target, device_model=model)
+        ik_text, ik_bytes, ik_exists = adb_read_from_offset(
             args.target, ik_path, offset=ik_offset, serial=args.serial
         )
-        gpu_text, gpu_bytes = adb_read_from_offset(
+        gpu_text, gpu_bytes, _gpu_exists = adb_read_from_offset(
             args.target, gpu_path, offset=gpu_offset, serial=args.serial
         )
+        if not ik_exists:
+            missing_logs.append(ik_path)
     else:
         if not args.ikernel_log and not args.gpu_log:
             print("error: pass --ikernel-log/--gpu-log or --adb", file=sys.stderr)
             return 1
+        if args.ikernel_log and not args.ikernel_log.is_file():
+            missing_logs.append(str(args.ikernel_log))
+        if args.gpu_log and not args.gpu_log.is_file():
+            missing_logs.append(str(args.gpu_log))
         ik_text, ik_bytes = (
             read_tail_bytes(args.ikernel_log, ik_offset) if args.ikernel_log else ("", 0)
         )
@@ -627,6 +708,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gpu_text=gpu_text,
         ikernel_bytes=ik_bytes,
         gpu_bytes=gpu_bytes,
+        missing_logs=missing_logs,
     )
 
     if args.out:

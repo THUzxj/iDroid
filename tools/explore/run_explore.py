@@ -23,15 +23,23 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from bridge_ctl import disable_bridge, dump_android_hierarchy, enable_bridge, query_status
+from bridge_ctl import (
+    dump_android_hierarchy,
+    enable_bridge,
+    query_status,
+    restart_panel,
+    restore_flags,
+)
 from log_oracle import (
     adb_base_cmd,
     adb_read_from_offset,
     analyze_logs,
     capture_adb_baseline,
+    detect_app_device,
     render_markdown,
     write_evidence,
     _remote_log_paths,
@@ -141,16 +149,86 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--keep-enabled",
         action="store_true",
-        help="Do not disable AX bridge flags on exit when --enable-bridge was used",
+        help="Do not restore AX bridge flags on exit when --enable-bridge was used",
+    )
+    p.add_argument(
+        "--restart-guest",
+        action="store_true",
+        help="Restart dev.idroid.panel and wait for live bridged iOS nodes when the bridge is not yet active",
+    )
+    p.add_argument(
+        "--wait-bridge-sec",
+        type=int,
+        default=45,
+        help="Max seconds to wait for ax.sock and bridged Android nodes after --restart-guest",
+    )
+    p.add_argument(
+        "--allow-unbridged",
+        action="store_true",
+        help="Skip pre-run bridged-tree readiness verification (e.g. for custom non-UI checks)",
     )
     p.add_argument(
         "--push-fastbot-blacklist",
         action="store_true",
-        help="Push configs/fastbot-max.widget.black to /sdcard/max.widget.black before Fastbot",
+        help="Push configs/fastbot-max.widget.black and fastbot-max.config to /sdcard/ before Fastbot",
     )
     p.add_argument("--dry-run", action="store_true", help="Print the planned command without executing")
     p.add_argument("--fail-on-warning", action="store_true", help="Fail exit code on warning-level log findings")
     return p
+
+
+def check_bridge_readiness(
+    target: str, serial: Optional[str] = None
+) -> Tuple[bool, str, Dict[str, object]]:
+    """Verify the guest daemon socket is live and Android UIAutomator sees bridged iOS nodes."""
+    st = query_status(target, serial=serial)
+    if not st.get("guest_bin"):
+        return (
+            False,
+            f"idroid-axbridge binary missing; run scripts/build-axbridge.sh && "
+            f"IDROID_TARGET={target} scripts/install-axbridge.sh",
+            st,
+        )
+    if not st.get("launchd_job") or not st.get("guest_sock"):
+        return (
+            False,
+            "guest accessibility bridge is not active yet (launchd job or ax.sock missing); "
+            "restart the guest so GuestFiles/fwprep job registers dev.idroid.axbridge "
+            "(or re-run with --restart-guest on app target)",
+            st,
+        )
+    try:
+        _, summary = dump_android_hierarchy(serial=serial)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"uiautomator dump failed while checking bridge readiness: {exc}", st
+    bridged = int(summary.get("bridged_ios_nodes", 0))
+    if bridged <= 0:
+        return (
+            False,
+            "Android accessibility hierarchy contains 0 bridged iOS nodes "
+            "(ensure dev.idroid.panel is in foreground and booted with files/ax-bridge enabled)",
+            {"status": st, "ui_summary": summary},
+        )
+    return True, f"bridge ready ({bridged} bridged iOS nodes)", {"status": st, "ui_summary": summary}
+
+
+def ensure_bridge_ready(args: argparse.Namespace) -> Tuple[bool, str]:
+    ready, reason, _ = check_bridge_readiness(args.target, serial=args.serial)
+    if ready:
+        return True, reason
+    if not args.restart_guest or args.target != "app":
+        return False, reason
+
+    print("[explore] bridge not active; restarting dev.idroid.panel and waiting...", flush=True)
+    restart_panel(serial=args.serial)
+    deadline = time.monotonic() + max(5, args.wait_bridge_sec)
+    last_reason = reason
+    while time.monotonic() < deadline:
+        time.sleep(3.0)
+        ready, last_reason, _ = check_bridge_readiness(args.target, serial=args.serial)
+        if ready:
+            return True, last_reason
+    return False, f"timed out waiting for active bridge after restart: {last_reason}"
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -172,16 +250,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     out_dir.mkdir(parents=True, exist_ok=True)
     prior_state: Optional[Dict[str, object]] = None
-    if args.enable_bridge:
-        prior_state = query_status(args.target, serial=args.serial)
-        if not prior_state.get("opt_in_active"):
-            enable_bridge(args.target, serial=args.serial)
-
-    baseline = capture_adb_baseline(args.target, serial=args.serial)
-    (out_dir / "baseline.json").write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
-
+    flags_modified = False
+    baseline: Optional[Dict[str, object]] = None
     tool_rc = 0
+
     try:
+        if args.enable_bridge:
+            prior_state = query_status(args.target, serial=args.serial)
+            if not prior_state.get("opt_in_active") or not prior_state.get("guest_flag"):
+                enable_bridge(args.target, serial=args.serial)
+                flags_modified = True
+
+        if not args.allow_unbridged and (args.enable_bridge or args.tool != "custom"):
+            ready, reason = ensure_bridge_ready(args)
+            if not ready:
+                print(f"[explore] error: {reason}", file=sys.stderr)
+                return 3
+            print(f"[explore] {reason}", flush=True)
+
+        baseline = capture_adb_baseline(args.target, serial=args.serial)
+        (out_dir / "baseline.json").write_text(
+            json.dumps(baseline, indent=2) + "\n", encoding="utf-8"
+        )
+
         if args.tool == "fastbot" and args.push_fastbot_blacklist:
             bl = CONFIGS_DIR / "fastbot-max.widget.black"
             cfg = CONFIGS_DIR / "fastbot-max.config"
@@ -202,13 +293,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             proc = subprocess.run(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
             tool_rc = proc.returncode
     finally:
-        if (
-            args.enable_bridge
-            and not args.keep_enabled
-            and prior_state is not None
-            and not prior_state.get("opt_in_active")
-        ):
-            disable_bridge(args.target, serial=args.serial)
+        if flags_modified and not args.keep_enabled and prior_state is not None:
+            restore_flags(args.target, prior_state, serial=args.serial)
 
     # Capture post-run artifacts (best-effort so log oracle always runs).
     capture_screenshot(out_dir / "post-run.png", serial=args.serial)
@@ -223,18 +309,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[explore] warning: uiautomator dump failed: {exc}", file=sys.stderr)
 
     # Incremental log oracle over bytes appended during the run.
-    ik_path, gpu_path = _remote_log_paths(args.target)
-    ik_text, ik_bytes = adb_read_from_offset(
-        args.target, ik_path, offset=baseline["ikernel_offset"], serial=args.serial
+    assert baseline is not None
+    model = str(baseline.get("device_model", "")) if args.target == "app" else ""
+    ik_path, gpu_path = _remote_log_paths(args.target, device_model=model)
+    ik_text, ik_bytes, ik_exists = adb_read_from_offset(
+        args.target, ik_path, offset=int(baseline.get("ikernel_offset", 0)), serial=args.serial
     )
-    gpu_text, gpu_bytes = adb_read_from_offset(
-        args.target, gpu_path, offset=baseline["gpu_offset"], serial=args.serial
+    gpu_text, gpu_bytes, _gpu_exists = adb_read_from_offset(
+        args.target, gpu_path, offset=int(baseline.get("gpu_offset", 0)), serial=args.serial
     )
+    missing_logs = [] if ik_exists else [ik_path]
     report = analyze_logs(
         ikernel_text=ik_text,
         gpu_text=gpu_text,
         ikernel_bytes=ik_bytes,
         gpu_bytes=gpu_bytes,
+        missing_logs=missing_logs,
     )
     write_evidence(report, out_dir)
     print(render_markdown(report))

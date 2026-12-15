@@ -9,22 +9,24 @@ and catching iOS/GPU regressions via `ikernel.log` + `gpu-host.log`.
 
 ## Quick start
 
-1. **Build & install the optional guest bridge daemon** (once per firmware/root):
+1. **Build & install the optional guest bridge daemon** (once per firmware/root; pass
+   `IDROID_TARGET=app` so the binary lands in the same app root that `bridge_ctl.py` targets,
+   or `IDROID_TARGET=shell` when using `scripts/boot.sh`):
 
    ```sh
    scripts/build-axbridge.sh
-   scripts/install-axbridge.sh          # or bundle into APK via scripts/build-apk.sh
+   IDROID_TARGET=app scripts/install-axbridge.sh  # or bundle into APK via scripts/build-apk.sh
    ```
 
-2. **Opt in on the device** (creates `files/ax-bridge` and `root/private/var/idroid/ax-bridge-enabled`):
+2. **Opt in on the device** (creates the authoritative `files/ax-bridge` flag and active profile's `ax-bridge-enabled`):
 
    ```sh
    python3 tools/explore/bridge_ctl.py enable
    python3 tools/explore/bridge_ctl.py status
    ```
 
-   Restart iOS once so `GuestFiles` / `fwprep job` registers `dev.idroid.axbridge` in
-   `launchd.plist`.
+   Restart iOS once (or pass `--enable-bridge --restart-guest` to `run_explore.py`) so
+   `GuestFiles` / `fwprep job` registers `dev.idroid.axbridge` in `launchd.plist`.
 
 3. **Verify the bridged Android accessibility tree**:
 
