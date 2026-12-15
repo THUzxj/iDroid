@@ -1258,6 +1258,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onFrame(int width, int height, ByteBuffer pixels) {
+        PanelAccessibilityProvider ax = accessibilityProvider;
+        if (ax != null) ax.onFrameUpdated();
         if (DisplayLink.onScreen(this)) {
             boolean hadFrame;
             synchronized (lock) {
@@ -1652,13 +1654,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final int SYNTHETIC_AX = -3;
     private static final long AX_TAP_HOLD_MS = 80;
 
-    /** Dispatches a synthetic tap at normalized panel coordinates (0..1). */
+    /** Dispatches a synthetic tap at visual normalized panel coordinates (0..1). */
     void tapNormalized(float nx, float ny) {
-        final float x = Math.max(0f, Math.min(1f, nx));
-        final float y = Math.max(0f, Math.min(1f, ny));
+        final float u = Math.max(0f, Math.min(1f, nx));
+        final float v = Math.max(0f, Math.min(1f, ny));
         PanelAccessibilityProvider ax = accessibilityProvider;
-        if (ax != null) ax.onPanelTap(x, y);
+        if (ax != null) ax.onPanelTap(u, v);
         if (!showsIos() || link == null) return;
+        int q;
+        synchronized (lock) { q = quarterTurns; }
+        float[] mapped = AxSnapshot.mapVisualToDigitizer(u, v, q);
+        final float x = mapped[0];
+        final float y = mapped[1];
         Runnable run = () -> {
             if (!showsIos() || link == null) return;
             final int f = fingerOf(SYNTHETIC_AX, true);
@@ -2083,7 +2090,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private boolean touch(MotionEvent e) {
-        if (link == null) return accessibilityProvider != null && accessibilityProvider.isMockMode();
+        if (link == null) return accessibilityProvider != null;
         int action = e.getActionMasked();
         synchronized (lock) {
             if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show

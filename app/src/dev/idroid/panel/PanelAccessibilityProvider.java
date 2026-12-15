@@ -6,6 +6,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Bundle;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.View;
 import android.view.ViewParent;
@@ -24,28 +25,49 @@ import java.util.Locale;
  * and Mobile MCP can inspect and target controls inside the iOS surface.
  */
 final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
+    private static final long STALE_QUERY_MS = 150;
+    private static final long FRAME_REFRESH_MS = 500;
+    private static final long TAP_SETTLE_MS = 180;
+
     private final PanelView panel;
     private final boolean mockMode;
+    private final Runnable refreshImmediate;
+    private final LongConsumer refreshDelayed;
     private volatile AxSnapshot snapshot;
     private volatile long lastNotifiedHash;
+    private volatile long lastSnapshotAtMs;
     private int mockTapCount;  // main thread: counts taps on mock buttons in Phase 0
 
-    PanelAccessibilityProvider(PanelView panel, boolean mockMode) {
+    interface LongConsumer {
+        void accept(long value);
+    }
+
+    PanelAccessibilityProvider(PanelView panel, boolean mockMode,
+                               Runnable refreshImmediate, LongConsumer refreshDelayed) {
         this.panel = panel;
         this.mockMode = mockMode;
+        this.refreshImmediate = refreshImmediate;
+        this.refreshDelayed = refreshDelayed;
         if (mockMode) {
             AxSnapshot initial = AxSnapshot.phase0Mock(0);
             this.snapshot = initial;
             this.lastNotifiedHash = initial.structureHash();
+            this.lastSnapshotAtMs = SystemClock.uptimeMillis();
         }
     }
 
     static PanelAccessibilityProvider forPhase0Mock(PanelView panel) {
-        return new PanelAccessibilityProvider(panel, true);
+        return new PanelAccessibilityProvider(panel, true, null, null);
+    }
+
+    static PanelAccessibilityProvider forLiveBridge(
+            PanelView panel, Runnable refreshImmediate, LongConsumer refreshDelayed) {
+        return new PanelAccessibilityProvider(panel, false, refreshImmediate, refreshDelayed);
     }
 
     void setSnapshot(AxSnapshot next) {
         this.snapshot = next;
+        this.lastSnapshotAtMs = SystemClock.uptimeMillis();
         long nextHash = next == null ? 0L : next.structureHash();
         if (nextHash != lastNotifiedHash) {
             lastNotifiedHash = nextHash;
@@ -85,11 +107,14 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
     }
 
     /**
-     * In Phase 0 mock mode, updates the mock snapshot whenever a touch or ACTION_CLICK hits a
-     * clickable mock widget so automated explorers can observe real tree transitions.
+     * Handles a completed tap at normalized panel coordinates: updates the Phase 0 mock tree,
+     * or schedules a post-interaction refresh in live bridge mode.
      */
     void onPanelTap(float nx, float ny) {
-        if (!mockMode) return;
+        if (!mockMode) {
+            if (refreshDelayed != null) refreshDelayed.accept(TAP_SETTLE_MS);
+            return;
+        }
         AxSnapshot snap = snapshot;
         if (snap == null) return;
         for (int i = snap.nodes.size() - 1; i >= 0; i--) {
@@ -106,10 +131,22 @@ final class PanelAccessibilityProvider extends AccessibilityNodeProvider {
         }
     }
 
+    /** Throttled refresh hook invoked when new guest frames arrive in live mode. */
+    void onFrameUpdated() {
+        if (mockMode || refreshImmediate == null) return;
+        if (SystemClock.uptimeMillis() - lastSnapshotAtMs >= FRAME_REFRESH_MS) {
+            refreshImmediate.run();
+        }
+    }
+
     @Override
     public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
         AxSnapshot snap = snapshot;
         if (virtualViewId == HOST_VIEW_ID) {
+            if (!mockMode && refreshImmediate != null
+                    && SystemClock.uptimeMillis() - lastSnapshotAtMs >= STALE_QUERY_MS) {
+                refreshImmediate.run();
+            }
             return createHostNode(snap);
         }
         if (snap == null) return null;

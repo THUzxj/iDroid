@@ -260,11 +260,12 @@ Fastbot / DroidBot 默认只能感知 Android 层的 Crash / ANR，无法直接�
 
 ## 9. 已验证发现与待验证技术风险
 
-### Phase 0 / Phase 1 实测已确认（Xiaomi 13 Ultra，iOS 27.2.1）
+### Phase 0 / Phase 1 / Phase 2 实测已确认（Xiaomi 13 Ultra，iOS 27.2.1）
 1. **无需解禁 `AccessibilityUIServer` / `axassetsd`**：保持 `tools/fwprep/launchd.go` 原有禁用列表即可，`com.apple.iphone.axserver-systemwide`、`AXSpringBoardServer`、`AXBackBoardServer` 均正常在线，实测可稳定导出 `com.apple.springboard`（133 节点）、`com.apple.Preferences`（103 节点）、`com.apple.mobileslideshow`（81 节点）、`com.apple.mobilesafari`（56 节点）的真实控件树与前台 `bundleId`，未见新增 jetsam 或崩溃。
 2. **DER 权限块为刚需**：iOS 27 `backboardd` / `SpringBoard` 通过 `csops(16)` 读取 DER 编码权限（`0xFADE7172`，外层 `0x70` + 字典标签 `0xB0` + 布尔真值 `0xFF`），仅写 XML（`0xFADE7171`）会返回 `-25211`（`kAXErrorAPIDisabled`）。
 3. **运行身份与启动时机**：`idroid-axbridge` 需以 `UserName: mobile` 运行，且须等待 `/private/var/idroid/home-ready` 出现后再加载无障碍框架并开启 `_AXSApplicationAccessibilitySetEnabled(1)`，避免与早期启动阶段竞争。
 4. **前台 App 识别方式**：iOS 27 上 system-wide 属性 `1000` 经常指向 `SpringBoard` 状态栏，需优先使用 `AXUIElementCopyElementAtPosition` 命中屏幕中心点获取前台进程 PID，再通过 `_AXUIElementCreateAppElementWithPid` + `+[AXElement elementWithAXUIElement:]` 遍历完整 `children` 树。
+5. **Android 侧 `AxLink` 异步 Unix socket 通道已验证**：`AxLink.java` 通过 `LocalSocket`（`Namespace.FILESYSTEM`）异步拉取快照、零依赖 `AxSnapshot.parseJson()` 解析并驱动 `PanelAccessibilityProvider`，实测 `adb shell uiautomator dump` 完整呈现 103 个 iOS 设置节点，点击后 180 ms 节流刷新并触发 `TYPE_WINDOW_CONTENT_CHANGED`，即时切换至 81 个 iOS 照片节点；`PanelView.tapNormalized()` 已按 `quarterTurns` 校准旋转映射。
 
 ### 仍待后续阶段验证的风险
 1. **开启无障碍的长期副作用**：需在 Phase 2/3 长时间探索中评估全局开启 `_AXSApplicationAccessibilitySetEnabled(1)` 对重型三方 App / WebKit 内存占用和帧率的影响，确保测试开关关闭时零开销。

@@ -39,6 +39,7 @@ public final class MainActivity extends Activity {
     private volatile float sentVolume = -1;   // what the phone last told the guest
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private AxLink axLink;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
     private OrientationLockSync orientationLock;
@@ -249,6 +250,21 @@ public final class MainActivity extends Activity {
 
     private void applyAccessibilityBridge(android.content.Intent intent) {
         if (panel == null) return;
+        if (AxLink.isLiveEnabled(this, intent)) {
+            if (axLink == null) {
+                AxLink.ensureGuestFlag(this);
+                final PanelAccessibilityProvider[] holder = new PanelAccessibilityProvider[1];
+                axLink = new AxLink(AxLink.socketFile(this), snap -> {
+                    PanelAccessibilityProvider p = holder[0];
+                    if (p != null) p.setSnapshot(snap);
+                });
+                holder[0] = PanelAccessibilityProvider.forLiveBridge(
+                        panel, axLink::requestRefresh, axLink::requestDelayedRefresh);
+                panel.setAccessibilityProvider(holder[0]);
+            }
+            axLink.start();
+            return;
+        }
         boolean mock = new java.io.File(getFilesDir(), "ax-bridge-mock").exists()
                 || (intent != null && intent.getBooleanExtra("ax_bridge_mock", false));
         if (mock && panel.accessibilityProvider() == null) {
@@ -735,6 +751,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (axLink != null) axLink.start();
         if (displayManager != null && !mac && !watch) displayManager.registerDisplayListener(displayListener, volumeHandler);
         if (orientationLock != null) orientationLock.start();
         if (panel != null && !mac && !watch) panel.syncRotation();
@@ -916,6 +933,7 @@ public final class MainActivity extends Activity {
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
+        if (axLink != null) axLink.stop();
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
@@ -927,6 +945,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (axLink != null) { axLink.stop(); axLink = null; }
         if (visible != null && visible.get() == this) visible = null;
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (camera != null) { camera.close(); camera = null; }
