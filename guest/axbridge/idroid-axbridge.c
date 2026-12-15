@@ -42,6 +42,7 @@ typedef int32_t pid_t;
 typedef uint32_t socklen_t;
 
 #define RTLD_LAZY 1
+#define RTLD_DEFAULT ((void *)-2)
 #define O_RDONLY 0x0000
 #define O_WRONLY 0x0001
 #define O_CREAT 0x0200
@@ -430,6 +431,7 @@ static AxSels g_sels;
 static void *g_lib_ax = NULL;
 static void *g_axrt = NULL;
 static void *g_axutil = NULL;
+static void (*g_cf_release)(void *) = NULL;
 static volatile int g_stop = 0;
 static bool g_ax_enabled = false;
 
@@ -462,6 +464,9 @@ static bool load_frameworks(void) {
   g_lib_ax = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY);
   g_axrt = dlopen("/System/Library/PrivateFrameworks/AXRuntime.framework/AXRuntime", RTLD_LAZY);
   g_axutil = dlopen("/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities", RTLD_LAZY);
+  // CoreFoundation is already loaded by AXRuntime; resolve CFRelease via RTLD_DEFAULT
+  // without calling dlopen("CoreFoundation").
+  g_cf_release = (void (*)(void *))dlsym(RTLD_DEFAULT, "CFRelease");
   init_selectors();
   return g_axrt != NULL && objc_getClass("AXElement") != NULL;
 }
@@ -758,12 +763,18 @@ static void capture_snapshot(uint64_t seq, StrBuf *out) {
 
   id app_list[4];
   int app_count = 0;
+  // Owned CoreFoundation Create/Copy references to release once AXElement wrappers finish.
+  void *owned_refs[16];
+  int owned_count = 0;
 
   // Primary path on iOS 27: hit-test the center of the screen to identify the active foreground
   // application PID (attr 1000 often points at SpringBoard's status bar even when another app is up).
   if (create_sys && ax_cls && class_getClassMethod(ax_cls, g_sels.elementWithAXUIElement)) {
     void *sw = create_sys();
-    if (sw && set_timeout) set_timeout(sw, 0.5f);
+    if (sw) {
+      if (owned_count < 16) owned_refs[owned_count++] = sw;
+      if (set_timeout) set_timeout(sw, 0.5f);
+    }
     int32_t seen_pids[4] = {0, 0, 0, 0};
     int seen_count = 0;
 
@@ -773,7 +784,9 @@ static void capture_snapshot(uint64_t seq, StrBuf *out) {
       for (int p = 0; p < 3 && app_count < 1; ++p) {
         void *hit = NULL;
         int32_t hpid = 0;
-        if (at_pos(sw, probe_x[p], probe_y[p], &hit) == 0 && hit && get_pid(hit, &hpid) == 0 && hpid > 0) {
+        int32_t err = at_pos(sw, probe_x[p], probe_y[p], &hit);
+        if (hit && owned_count < 16) owned_refs[owned_count++] = hit;
+        if (err == 0 && hit && get_pid(hit, &hpid) == 0 && hpid > 0) {
           bool dup = false;
           for (int j = 0; j < seen_count; ++j) {
             if (seen_pids[j] == hpid) dup = true;
@@ -783,6 +796,7 @@ static void capture_snapshot(uint64_t seq, StrBuf *out) {
             if (c->pid == 0) c->pid = hpid;
             void *app_ref = create_app_pid(hpid);
             if (app_ref) {
+              if (owned_count < 16) owned_refs[owned_count++] = app_ref;
               if (set_timeout) set_timeout(app_ref, 0.5f);
               id el = msg_id_u64((id)ax_cls, g_sels.elementWithAXUIElement, (uint64_t)(uintptr_t)app_ref);
               if (el) app_list[app_count++] = el;
@@ -795,7 +809,9 @@ static void capture_snapshot(uint64_t seq, StrBuf *out) {
     // Fallback to system-wide attribute 1000 (focused application AXUIElementRef).
     if (app_count == 0 && sw && copy_attr) {
       void *focused_ref = NULL;
-      if (copy_attr(sw, 1000, &focused_ref) == 0 && focused_ref) {
+      int32_t err = copy_attr(sw, 1000, &focused_ref);
+      if (focused_ref && owned_count < 16) owned_refs[owned_count++] = focused_ref;
+      if (err == 0 && focused_ref) {
         if (set_timeout) set_timeout(focused_ref, 0.5f);
         int32_t fpid = 0;
         if (get_pid && get_pid(focused_ref, &fpid) == 0 && fpid > 0) c->pid = fpid;
@@ -947,6 +963,11 @@ static void capture_snapshot(uint64_t seq, StrBuf *out) {
 
   free(c);
   objc_autoreleasePoolPop(pool);
+  if (g_cf_release) {
+    for (int i = 0; i < owned_count; ++i) {
+      if (owned_refs[i]) g_cf_release(owned_refs[i]);
+    }
+  }
 }
 
 static bool write_all(int fd, const char *buf, size_t len) {
@@ -1044,20 +1065,19 @@ int main(int argc, char **argv) {
   signal(SIGINT, on_term);
   signal(SIGTERM, on_term);
 
-  // Strictly opt-in: if invoked without --enable and without the opt-in flag file, exit
-  // immediately before loading any AX frameworks so regular users incur zero overhead.
-  if (!once) {
-    if (!force_enable && access(flag_path, 0) != 0) {
-      return 0;
+  // Strictly opt-in (for both daemon and --once modes): if invoked without --enable and
+  // without the opt-in flag file, exit immediately before loading any AX frameworks so
+  // regular users incur zero overhead.
+  if (!force_enable && access(flag_path, 0) != 0) {
+    return 0;
+  }
+  if (!once && wait_home) {
+    log_line("waiting for /private/var/idroid/home-ready");
+    while (!g_stop && access(DEFAULT_HOME_READY, 0) != 0) {
+      usleep(500000u);
     }
-    if (wait_home) {
-      log_line("waiting for /private/var/idroid/home-ready");
-      while (!g_stop && access(DEFAULT_HOME_READY, 0) != 0) {
-        usleep(500000u);
-      }
-      if (g_stop) return 0;
-      log_line("home-ready detected");
-    }
+    if (g_stop) return 0;
+    log_line("home-ready detected");
     // Re-check opt-in flag in case it was removed during boot.
     if (!force_enable && access(flag_path, 0) != 0) {
       return 0;
