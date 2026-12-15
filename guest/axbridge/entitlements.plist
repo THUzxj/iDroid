@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Entitlements for idroid-axbridge (ikernel serves both XML and DER blobs via csops). -->
+<plist version="1.0">
+<dict>
+  <key>platform-application</key><true/>
+  <key>com.apple.private.security.no-sandbox</key><true/>
+  <key>com.apple.accessibility.api</key><true/>
+  <key>com.apple.accessibility.physicalinteraction.client</key><true/>
+  <key>com.apple.iphone.axserver-systemwide</key><true/>
+  <key>com.apple.private.accessibility.allow-client-access</key><true/>
+  <key>com.apple.private.accessibility.inspection</key><true/>
+  <key>com.apple.private.accessibility.automation</key><true/>
+  <key>com.apple.springboard.accessibility</key><true/>
+  <key>com.apple.backboardd.accessibility</key><true/>
+</dict>
+</plist>
