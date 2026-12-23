@@ -426,7 +426,7 @@ static uint64_t send_raw(uint8_t* msg, uint32_t size, uint32_t port, bool comple
 // One descriptor of a complex message at `at`: 12 bytes for a port, 16 for the others.
 static void put_desc(uint8_t* at, uint8_t type, uint32_t name_or_count, uint8_t disposition_or_copy,
                      uint64_t address = 0) {
-  memset(at, 0, 16);
+  memset(at, 0, type == 0 ? 12 : 16);
   if (type == 0) {
     memcpy(at, &name_or_count, 4);
     at[10] = disposition_or_copy;
