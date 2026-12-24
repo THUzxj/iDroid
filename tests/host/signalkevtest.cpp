@@ -63,6 +63,7 @@ static std::atomic<int> g_watched{-1};
 static std::atomic<uint32_t> g_sig_reads{0}, g_state_reads{0}, g_state_pids{0}, g_bad_pids{0};
 static std::atomic<uint32_t> g_execs{0};
 void set_signal_watched(bool on) { g_watched.store(on ? 1 : 0); }
+bool watch_files(bool) { return true; }
 uint32_t watch_signal(int32_t dsig) {
   g_watched.store(1);
   return signal_posts(self_pid(), dsig);

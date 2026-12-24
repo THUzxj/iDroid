@@ -197,6 +197,7 @@ struct Proc {
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
+  bool files_watched;             // it holds one of the host's inotify instances (watch_files)
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
   bool killed;                    // sent SIGKILL: its parent's observer looks for it soon
   // Its process watcher (kevent's proc_main) sleeps on this word unless it is pid 1: bumped
@@ -896,6 +897,35 @@ void set_signal_watched(bool on) {
   if (!g) return;
   shm::Hold h(g->lock);
   self().sig_watched = on;
+}
+
+bool user_program(const char* path, bool macos, bool tty) {
+  if (!macos) return strstr(path, kAppsDir) != nullptr;
+  // /Applications, /System/Applications, a home folder's and the cryptex's (Safari).
+  return tty || (strstr(path, "/Applications/") && !strstr(path, ".appex/"));
+}
+
+// The host's /dev/tty opens only for a process that has a controlling terminal.
+bool has_terminal() {
+  int fd = open("/dev/tty", O_RDONLY | O_NOCTTY | O_CLOEXEC);
+  if (fd >= 0) close(fd);
+  return fd >= 0;
+}
+
+bool watch_files(bool on) {
+  // Android's default is 128 instances a user. The network's watches (bsd_net) take some 40,
+  // and the app and a second system (the watch's) need theirs. Daemons all start at boot: they
+  // leave some for the apps, whose files the user sees change.
+  constexpr int kInstances = 48, kDaemons = 32;
+  const bool user = on && user_program(self().path, d::g_macos_ssv, d::g_macos_ssv && has_terminal());
+  shm::Hold h(g->lock);
+  if (on) {
+    int n = 0;
+    for (const auto& p : g->procs) n += p.used && !p.exited && p.files_watched;
+    if (n >= (user ? kInstances : kDaemons)) return false;
+  }
+  self().files_watched = on;
+  return true;
 }
 
 // Sets this process's signal watch and returns its count of `dsig` posts so far, under one

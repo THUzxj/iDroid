@@ -85,6 +85,14 @@ void set_signal_watched(bool on);
 // Sets the watch and returns its post count for `dsig` in one lock hold, so a post cannot
 // slip between the two steps of registering a watch.
 uint32_t watch_signal(int32_t dsig);
+// Whether the program at `path` is one the user runs, not a service of the system's: an app, or
+// on a Mac also what has a controlling terminal (`tty`). An app's extensions on a Mac (its
+// widgets) are not: they start with the desktop.
+bool user_program(const char* path, bool macos, bool tty);
+
+// Asks for one of the inotify instances that iOS's processes may hold for EVFILT_VNODE, or
+// gives it back. False when they are all taken.
+bool watch_files(bool on);
 
 // Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
 // fails), opens and holds the executable for csops, and stores path, comm, and image under the
