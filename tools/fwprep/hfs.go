@@ -553,6 +553,7 @@ const (
 	hfsRootID     = 2
 	hfsCompressed = 0x20 // UF_COMPRESSED in ownerFlags
 	hfsMaxAttr    = 64 << 20
+	hfsMaxEntries = 1 << 24
 
 	decmpfsName  = "com.apple.decmpfs"
 	resourceName = "com.apple.ResourceFork"
@@ -688,9 +689,12 @@ func addNeed(total, add int64) int64 {
 // need is about what the volume's files take on the host: their contents, rounded up to
 // 4 KiB blocks, and a block for each folder and link, walked as extract walks them: each
 // folder hard link's folder again, as it is copied there, and each file hard link's file, as
-// it may be (linkOrCopy, where the host refuses the link).
+// it may be (linkOrCopy, where the host refuses the link). Folder hard links in the folders of
+// others can double the entries at each level: past hfsMaxEntries, 64 GiB of blocks for the
+// entries alone, it gives up and says that nothing has the room.
 func (u *hfsUnpack) need(skip map[string]bool) int64 {
 	var total int64
+	entries := 0
 	onPath := map[uint32]bool{}
 	file := func(e *hfsEntry) {
 		sz := u.size(e)
@@ -717,6 +721,10 @@ func (u *hfsUnpack) need(skip map[string]bool) int64 {
 				continue
 			}
 			seen[e.name] = true
+			if entries++; entries > hfsMaxEntries {
+				total = math.MaxInt64
+				return
+			}
 			total = addNeed(total, 4096)
 			switch {
 			case e.folder:

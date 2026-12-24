@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	apfs "github.com/blacktop/go-apfs"
@@ -174,6 +175,30 @@ func TestHFSNeedCountsLinks(t *testing.T) {
 	want := int64(4*4096 + 2*(4096+1<<20) + 2*8192)
 	if got := u.need(nil); got != want {
 		t.Errorf("need %d, want %d", got, want)
+	}
+}
+
+// 40 folders, each with two hard links to the next: no walk of 2^40 entries, and no extraction.
+func TestHFSNeedBoundsNestedLinks(t *testing.T) {
+	u := &hfsUnpack{children: map[uint32][]*hfsEntry{}, dirs: map[uint32]*hfsEntry{}}
+	for i := uint32(0); i < 40; i++ {
+		id := 100 + i
+		if i == 0 {
+			id = hfsRootID
+		}
+		u.dirs[i] = &hfsEntry{id: id, folder: true}
+		u.children[id] = []*hfsEntry{{name: "a", kind: "fdrpMACS", special: i + 1}, {name: "b", kind: "fdrpMACS", special: i + 1}}
+	}
+	need := make(chan int64, 1)
+	go func() { need <- u.need(nil) }()
+	select {
+	case n := <-need:
+		// Refused even where the host does not tell its free space.
+		if err := checkSpace(filepath.Join(t.TempDir(), "none", "out"), n); err == nil {
+			t.Errorf("%d bytes accepted", n)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("still walking after a minute")
 	}
 }
 
