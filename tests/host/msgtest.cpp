@@ -2030,6 +2030,64 @@ static void exception_ports_lifecycle() {
   check(ipc::port_destruct(h3, 0, 0) == 0, "exception_ports: destroy h3");
 }
 
+// mach_port_mod_refs: a right the name does not hold is KERN_INVALID_RIGHT, a count below zero or a
+// delta past MACH_PORT_UREFS_MAX KERN_INVALID_VALUE, and nothing changes; a count stops at the
+// maximum. A task that asks for 2^31 references must not keep the IPC lock when it ends.
+static void mod_refs_bounds() {
+  const int me = ipc::current_task();
+  auto refs = [&](uint32_t name, uint32_t right) {
+    uint32_t n = 0;
+    return ipc::port_get_refs(me, name, right, &n) ? UINT32_MAX : n;
+  };
+  const uint32_t dead = ipc::port_allocate(4), p = ipc::port_allocate(1), set = ipc::port_allocate(3);
+  check(ipc::port_mod_refs(dead, 4, -2) == 18 && refs(dead, 4) == 1, "mod_refs: a dead name's count is not negative");
+  check(ipc::port_mod_refs(dead, 4, 0xffff) == 0 && refs(dead, 4) == 0xffff && ipc::port_mod_refs(dead, 4, -1) == 0 &&
+            refs(dead, 4) == 0xffff && ipc::port_mod_refs(dead, 4, -0xffff) == 0 && refs(dead, 4) == UINT32_MAX,
+        "mod_refs: a dead name's count stays at the maximum until all are given up");
+  check(ipc::port_mod_refs(p, 0, 1) == 17 && ipc::port_mod_refs(set, 0, 1) == 17 && refs(p, 0) == 0 && refs(set, 0) == 0,
+        "mod_refs: no send right comes of a receive right or a port set");
+  check(ipc::port_mod_refs(p, 4, -1) == 17 && ipc::port_mod_refs(p, 2, -1) == 17 && ipc::port_mod_refs(p, 3, -1) == 17 &&
+            ipc::port_mod_refs(set, 1, -1) == 17,
+        "mod_refs: a right the name does not hold is KERN_INVALID_RIGHT");
+  check(ipc::port_mod_refs(p, 1, 1) == 18 && ipc::port_mod_refs(p, 1, -2) == 18 && ipc::port_mod_refs(set, 3, 1) == 18 &&
+            ipc::port_mod_refs(p, 1, 0) == 0 && refs(p, 1) == 1 && refs(set, 3) == 1,
+        "mod_refs: receive rights and port sets are given up one, not counted");
+  ipc::port_insert_right(p, p, 21 /*MAKE_SEND_ONCE*/);
+  check(refs(p, 2) == 1 && ipc::port_mod_refs(p, 2, 1) == 18 && ipc::port_mod_refs(p, 0, 1) == 17 &&
+            ipc::port_mod_refs(p, 2, -1) == 0 && refs(p, 2) == 0,
+        "mod_refs: nor is a send-once right, and it becomes no send right");
+  ipc::port_insert_right(p, p, 20 /*MAKE_SEND*/);
+  check(ipc::port_mod_refs(p, 0, INT32_MAX) == 18 && ipc::port_mod_refs(p, 0, INT32_MIN) == 18 && refs(p, 0) == 1,
+        "mod_refs: a delta past the maximum is KERN_INVALID_VALUE");
+  check(ipc::port_mod_refs(p, 0, 0xffff) == 0 && ipc::port_mod_refs(p, 0, 0xffff) == 0 && refs(p, 0) == 0xffff,
+        "mod_refs: send references stop at the maximum");
+  // Rights that come one by one are not stopped at the maximum here: giving up "all" still is all.
+  ipc::port_mod_refs(p, 0, -0xffff);
+  for (int i = 0; i < 70000; ++i) ipc::port_insert_right(p, p, 20);
+  check(ipc::port_mod_refs(p, 0, -1) == 0 && refs(p, 0) == 70000 && ipc::port_mod_refs(p, 0, -0xffff) == 0 &&
+            refs(p, 0) == 0,
+        "mod_refs: more than the maximum goes all at once");
+  // A send right and a send-once right whose port ends are dead names, reached as nothing else.
+  const uint32_t q = ipc::port_allocate(1), t = static_cast<uint32_t>(ipc::task_create_for_spawn(7801, me));
+  uint32_t send = 0, once = 0, disp = 0;
+  ipc::become_task(static_cast<int>(t));
+  ipc::port_extract_right(me, ipc::pid_of_task(me), q, 20, &send, &disp);
+  ipc::port_extract_right(me, ipc::pid_of_task(me), q, 21, &once, &disp);
+  ipc::become_task(me);
+  ipc::port_mod_refs(q, 1, -1);
+  ipc::become_task(static_cast<int>(t));
+  const int as_send = ipc::port_mod_refs(send, 0, -1), as_dead = ipc::port_mod_refs(send, 4, -1);
+  const int once_send = ipc::port_mod_refs(once, 2, -1), once_dead = ipc::port_mod_refs(once, 4, -1);
+  uint32_t type = 0;
+  const bool gone = ipc::port_type(send, &type) != 0 && ipc::port_type(once, &type) != 0;
+  ipc::become_task(me);
+  check(as_send == 17 && as_dead == 0 && once_send == 17 && once_dead == 0 && gone,
+        "mod_refs: a right whose port ended is a dead name only");
+  ipc::task_destroy(static_cast<int>(t), 7801);
+  ipc::port_destroy(me, p);
+  ipc::port_destroy(me, set);
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "--bootstrap-lifecycle-only")) {
     shm::init();
@@ -2060,6 +2118,7 @@ int main(int argc, char** argv) {
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
   descriptor_validation(port);
   receive_copyout_failure();
+  mod_refs_bounds();
 
   sender_test(port);
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
