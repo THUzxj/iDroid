@@ -63,6 +63,7 @@ struct Shared {
   std::atomic<int> held;     // the owner to be killed has the lock
   std::atomic<int> judged;   // the slow locker found the owner gone
   std::atomic<int> go;       // and may take the lock
+  std::atomic<int> again;    // it did not get it, and checks the owner once more
   std::atomic<int> inside;   // lockers in the critical section now
   std::atomic<int> most;     // the most there ever were
   std::atomic<int> entered;
@@ -70,6 +71,7 @@ struct Shared {
 };
 Shared* s;
 bool g_slow;  // this process is the slow locker
+bool g_own_ids;  // in a pid namespace of the test's own
 
 template <typename F>
 bool until(F f, int ms) {
@@ -111,7 +113,8 @@ pid_t child_with_tid(pid_t tid, void (*body)()) {
   for (int tries = 0; tries < 20; ++tries) {  // another process may get the id first
     char num[16];
     const int len = snprintf(num, sizeof num, "%d", tid - 1);
-    int fd = open("/proc/sys/kernel/ns_last_pid", O_WRONLY | O_CLOEXEC);
+    // Only in a namespace of its own: elsewhere it would choose other programs' ids too.
+    int fd = g_own_ids ? open("/proc/sys/kernel/ns_last_pid", O_WRONLY | O_CLOEXEC) : -1;
     const bool set = fd >= 0 && write(fd, num, len) == len;
     if (fd >= 0) close(fd);
     if (!set) {
@@ -248,15 +251,17 @@ int next_owner() {
   }
   const bool taken = until([] { return s->entered.load() == 1; }, 5000);
   const pid_t w = child([] { critical(nullptr); });  // sets the waiters bit, as the slow one saw it
-  until([] { return (s->lock.s_.load() & FUTEX_WAITERS) != 0; }, 5000);
+  const bool marked = until([] { return (s->lock.s_.load() & FUTEX_WAITERS) != 0; }, 2000);
   s->go.store(1);
-  usleep(300000);
+  // Until it tried: it is in beside the owner, or was refused and looks at the owner again.
+  const bool tried = until([] { return s->most.load() > 1 || s->again.load() != 0; }, 2000);
   const int most = s->most.load();
   s->leave.store(1);
   const bool all = until([] { return s->entered.load() == 3; }, 5000);
-  const bool ok = judged && taken && most == 1 && all;
-  printf("owner's id %d reused by the next owner: at most %d inside, %d of 3 got in: %s\n", d, most,
-         s->entered.load(), ok ? "ok" : "FAILED");
+  const bool ok = judged && taken && marked && tried && most == 1 && all;
+  printf("owner's id %d reused by the next owner: at most %d inside, %d of 3 got in%s: %s\n", d, most,
+         s->entered.load(), marked && tried ? "" : ", the slow locker was not seen to try",
+         ok ? "ok" : "FAILED");
   end(r);
   end(w);
   end(g_slow_pid);
@@ -290,6 +295,7 @@ int run_in_namespace() {
       if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ||
           mount("proc", "/proc", "proc", 0, nullptr))
         _exit(kCannot);
+      g_own_ids = true;
       _exit(run());
     }
     int st = 0;
@@ -305,6 +311,7 @@ int run_in_namespace() {
 }  // namespace
 
 static int owner_check_open(const char* path, int flags) {
+  if (g_slow && s->judged.load()) s->again.store(1);
   const int fd = open(path, flags);
   if (g_slow && fd < 0 && !s->judged.exchange(1)) {
     const int e = errno;

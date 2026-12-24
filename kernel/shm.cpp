@@ -192,8 +192,9 @@ inline uint64_t tick_rate() { return commpage::host_frequency(); }
 // Does the thread that had id `tid` at time `seen` (boot_ticks) still run, in any process?
 // /proc/<tid>/stat: "pid (comm) state ..."; a zombie (a main thread that ended, a process
 // nobody has reaped yet) holds nothing. Linux gives an ended thread's id to a new one: that one
-// started (field 22) after `seen`. (Within one 10 ms tick of it the two look alike, but ids are
-// given in turn: one comes round after some pid_max others, 32768 or more, not within a tick.)
+// started (field 22) after `seen`. (Within one 10 ms tick of it the two look alike: the owner
+// would have to read its id, take the lock, end and have its id given out again within that tick.
+// Ids are given in turn, but `seen` can be long after the owner's start: not impossible, only rare.)
 bool thread_alive(uint32_t tid, uint32_t seen) {
   char path[40], buf[512];
   snprintf(path, sizeof path, "/proc/%u/stat", tid);
@@ -266,7 +267,7 @@ void Lock::lock() {
     if (r < 0 && wait_errno == ETIMEDOUT && !thread_alive(v & kTid, v >> 32)) {
       // The owner died holding it (SIGKILL from launchd, a crash inside the kernel):
       // whoever replaces the dead owner's word has the lock. The word cannot have come back
-      // meanwhile through a new owner with the same TID: its time is a later one.
+      // meanwhile through a new owner with the same TID: its time is a later one (thread_alive).
       if (s_.compare_exchange_strong(v, self | kWaiters, std::memory_order_acquire)) {
         logf("ikernel: recovered a lock whose owner (thread %u) died",
              static_cast<uint32_t>(v & kTid));
