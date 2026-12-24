@@ -412,30 +412,85 @@ func udifDecode(kind uint32, in, out []byte) error {
 
 // xzDictOver is whether a block of the xz streams in b asks for a dictionary of more than limit
 // bytes. The reader allocates what is asked for, up to 4 GiB, and Go clears all of it when it
-// uses that memory again: a few chunks of a hundred bytes would take several gigabytes. A block's
-// header is at a multiple of 4 bytes: its size, flags, the sizes these say it has, the filter
-// (LZMA2 is the only one read) and a CRC-32.
+// uses that memory again: a few chunks of a hundred bytes would take several gigabytes. It goes
+// from block to block as the reader does, as the data of one may hold an xz file of its own, and
+// ends where the reader would fail.
 func xzDictOver(b []byte, limit int64) bool {
-	for ; len(b) >= 8; b = b[4:] {
-		n := 4 * int(b[0])
-		if n == 0 || n+4 > len(b) || b[1]&0x3f != 0 {
-			continue
+	for len(b) >= 12 && string(b[:6]) == "\xfd7zXZ\x00" {
+		check, ok := map[byte]int{0: 0, 1: 4, 4: 8, 10: 32}[b[7]]
+		if !ok {
+			return false
 		}
-		f := b[2:n]
-		for range bits.OnesCount8(b[1]) {
-			_, k := binary.Uvarint(f)
-			f = f[max(k, 0):]
+		b = b[12:]
+		for len(b) > 0 && b[0] != 0 { // blocks
+			// The header: its size, flags, the sizes these say it has, the filter (LZMA2 is the
+			// only one read), zeroes and a CRC-32.
+			n := 4 * int(b[0])
+			if n+4 > len(b) || b[1]&0x3f != 0 {
+				return false
+			}
+			f := b[2:n]
+			for range bits.OnesCount8(b[1]) {
+				_, k := binary.Uvarint(f)
+				f = f[max(k, 0):]
+			}
+			id, k := binary.Uvarint(f)
+			if id != 0x21 || len(f) < k+2 || crc32.ChecksumIEEE(b[:n]) != binary.LittleEndian.Uint32(b[n:]) {
+				return false
+			}
+			if dict, err := lzma.DecodeDictCap(f[k+1]); err != nil || dict > limit {
+				return err == nil
+			}
+			size := lzma2Size(b[n+4:])
+			if size < 0 {
+				return false
+			}
+			b = b[min(n+4+(size+3)&^3+check, len(b)):]
 		}
-		id, k := binary.Uvarint(f)
-		if id != 0x21 || len(f) < k+2 {
-			continue
+		// The index: a zero, the number of blocks, two sizes for each, zeroes and a CRC-32.
+		if len(b) == 0 {
+			return false
 		}
-		dict, err := lzma.DecodeDictCap(f[k+1])
-		if err == nil && dict > limit && crc32.ChecksumIEEE(b[:n]) == binary.LittleEndian.Uint32(b[n:]) {
-			return true
+		at := 1
+		count, k := binary.Uvarint(b[at:])
+		at += max(k, 0)
+		if count > uint64(len(b)) {
+			return false
+		}
+		for range 2 * count {
+			_, k := binary.Uvarint(b[at:])
+			if k <= 0 {
+				return false
+			}
+			at += k
+		}
+		b = b[min((at+3)&^3+4+12, len(b)):] // and the stream's footer
+		for len(b) >= 4 && binary.LittleEndian.Uint32(b) == 0 {
+			b = b[4:]
 		}
 	}
 	return false
+}
+
+// lzma2Size is how many bytes the LZMA2 data at the start of b takes, or -1 if it has no end.
+func lzma2Size(b []byte) int {
+	for at := 0; at < len(b); {
+		c := b[at]
+		switch {
+		case c == 0:
+			return at + 1
+		case c <= 2 && at+3 <= len(b): // not compressed
+			at += 3 + int(binary.BigEndian.Uint16(b[at+1:])) + 1
+		case c >= 0x80 && at+5 <= len(b):
+			at += 5 + int(binary.BigEndian.Uint16(b[at+3:])) + 1
+			if c >= 0xc0 { // with new properties
+				at++
+			}
+		default:
+			return -1
+		}
+	}
+	return -1
 }
 
 // adcDecode undoes Apple Data Compression, an LZ77 of three kinds of op: a literal run

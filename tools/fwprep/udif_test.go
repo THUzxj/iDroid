@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -549,6 +550,19 @@ func TestUDIFDictionaryLimit(t *testing.T) {
 		binary.LittleEndian.PutUint32(h[len(h)-4:], crc32.ChecksumIEEE(h[:len(h)-4]))
 		return b
 	}
+	// A file of the image may be xz itself, and is kept as it is where it does not get smaller.
+	noise := make([]byte, 4096)
+	rand.Read(noise)
+	var file, holds []byte
+	for pad := range 4 {
+		file = slices.Concat(noise[:pad], dictOf(40), noise)
+		holds = compressXZ(t, file)
+		if at := bytes.Index(holds, dictOf(40)); at < 0 {
+			t.Fatal("the file in the chunk is compressed")
+		} else if at%4 == 0 {
+			break
+		}
+	}
 	lzmaHead := append([]byte{0x5d, 0xff, 0xff, 0xff, 0x7f}, bytes.Repeat([]byte{0xff}, 8)...)
 	for _, tc := range []struct {
 		name string
@@ -559,6 +573,8 @@ func TestUDIFDictionaryLimit(t *testing.T) {
 		{"xz of 64 MiB", dictOf(28), len(want), true},
 		{"xz of 4 GiB", dictOf(40), len(want), false},
 		{"a second xz stream of 4 GiB", append(dictOf(28), dictOf(40)...), 2 * len(want), false},
+		{"a third, after zeroes", slices.Concat(dictOf(28), dictOf(28), make([]byte, 8), dictOf(40)), 3 * len(want), false},
+		{"a file of 4 GiB in an xz of 64 MiB", holds, len(file), true},
 		{"LZMA of 2 GiB", append(lzmaHead, make([]byte, 64)...), 512, false},
 	} {
 		var before, after runtime.MemStats
