@@ -1121,7 +1121,8 @@ int main() {
     src_insn[0] = 0x528002a0u;
     src_insn[1] = 0xd65f03c0u;
     __builtin___clear_cache(reinterpret_cast<char*>(code_src), reinterpret_cast<char*>(code_src + 8));
-    check(mprotect(reinterpret_cast<void*>(code_src), vm::kPage, PROT_READ | PROT_EXEC) == 0,
+    // As the guest does it: make_entry trusts that it hears of every protection change.
+    check(vm::protect(code_src, vm::kPage, PROT_READ | PROT_EXEC) == 0,
           "exec entry: mark source page RX");
 
     using Fn = int (*)();
@@ -1357,7 +1358,7 @@ int main() {
     mix_code[1] = 0xd65f03c0u;  // ret
     mix_data[0] = 0x12345678u;
     __builtin___clear_cache(reinterpret_cast<char*>(mix_base), reinterpret_cast<char*>(mix_base + 8));
-    check(mprotect(reinterpret_cast<void*>(mix_base), vm::kPage, PROT_READ | PROT_EXEC) == 0,
+    check(vm::protect(mix_base, vm::kPage, PROT_READ | PROT_EXEC) == 0,
           "multi-VMA make_entry: mark page 0 RX while page 1 stays RW");
 
     uint64_t mix_sz = 2 * vm::kPage;
