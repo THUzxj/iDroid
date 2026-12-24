@@ -222,6 +222,22 @@ func TestAPFSNeedCountsLinks(t *testing.T) {
 	}
 }
 
+// Sizes whose sum is over 2^63 do not wrap into one that fits.
+func TestAPFSNeedDoesNotWrap(t *testing.T) {
+	v := testVolume{dirs: map[uint64][]apfs.Entry{}, files: map[uint64]*apfs.File{}}
+	for id := uint64(3); id < 7; id++ {
+		v.dirs[2] = append(v.dirs[2], apfs.Entry{Name: string(rune('a' + id)), ID: id, Type: uint16(types.DT_REG)})
+		v.files[id] = &apfs.File{Size: 1 << 62}
+	}
+	need, _, err := apfsNeed(v, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSpace(filepath.Join(t.TempDir(), "out"), need); err == nil {
+		t.Errorf("4 files of 2^62 bytes: %d bytes accepted", need)
+	}
+}
+
 // A sparse bundle's band that is there but cannot be read is an error, not zeros.
 func TestSparseBundleUnreadableBand(t *testing.T) {
 	if os.Geteuid() == 0 {

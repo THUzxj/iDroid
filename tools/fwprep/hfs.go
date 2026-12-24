@@ -202,8 +202,8 @@ func apfsNeed(r volumeReader, top uint64) (need, used int64, err error) {
 			return err
 		}
 		for _, e := range entries {
-			need += 4096
-			used += 4096
+			need = addNeed(need, 4096)
+			used = addNeed(used, 4096)
 			switch e.Type {
 			case uint16(types.DT_DIR):
 				if err := walk(e.ID, depth+1); err != nil {
@@ -213,12 +213,12 @@ func apfsNeed(r volumeReader, top uint64) (need, used int64, err error) {
 				size, ok := sizes[e.ID]
 				if !ok {
 					if f, err := r.OpenFileID(e.ID); err == nil && f != nil {
-						size = (f.Size + 4095) &^ 4095
+						size = addNeed(f.Size, 4095) &^ 4095
 					}
 					sizes[e.ID] = size
-					used += size
+					used = addNeed(used, size)
 				}
-				need += size
+				need = addNeed(need, size)
 			}
 		}
 		return nil
