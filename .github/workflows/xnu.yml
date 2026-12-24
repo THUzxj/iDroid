@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Temporary: records what a Mac's XNU answers to two ABI tests.
+name: xnu-abi
+on:
+  push:
+    branches: [tmp-xnu-abi]
+permissions:
+  contents: read
+jobs:
+  record:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run
+        timeout-minutes: 4
+        run: |
+          sw_vers; uname -a
+          for t in circle modrefs; do
+            xcrun -sdk macosx clang -arch arm64 -O1 -g $t.c -o $t
+            for i in 1 2; do ./$t > $t.$i 2>&1; echo "status $?" >> $t.$i; done
+            cmp $t.1 $t.2 && echo "== $t: two runs agree" || diff $t.1 $t.2 || true
+            sed "s/^/$t| /" $t.1
+          done
