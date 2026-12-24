@@ -276,6 +276,38 @@ func TestOTALinkDoesNotReplaceDirectory(t *testing.T) {
 	}
 }
 
+// A cache file is mapped while the entries after it are read: a link in its place by then is not
+// followed.
+func TestOTACacheFileReplacedByLink(t *testing.T) {
+	cache := make([]byte, 0x400)
+	copy(cache, "dyld_v1  arm64e")
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, cache, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linked := make(chan struct{})
+	w := &otaWriter{dest: t.TempDir(), sem: make(chan struct{}, 1), otaOptions: otaOptions{afterWrite: func(p string) error {
+		<-linked
+		return mapFile(p, func(b []byte) error {
+			b[0x200] = 1
+			return nil
+		})
+	}}}
+	entries := append(aaFile("YAA1", "x", 0o644, cache),
+		aaHeader("YAA1", aaUint("TYP", 1, 'L'), aaString("PAT", "x"), aaString("LNK", outside))...)
+	err := w.payload(bytes.NewReader(pbzStored('m', entries, 1024)))
+	close(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.wait(); err == nil {
+		t.Error("mapped a file through a link")
+	}
+	if b, err := os.ReadFile(outside); err != nil || !bytes.Equal(b, cache) {
+		t.Errorf("a file outside changed (%v)", err)
+	}
+}
+
 func TestOTAPayloadRejectsSymlinkEscapes(t *testing.T) {
 	if _, err := safeRel("."); err == nil {
 		t.Error("safeRel(\".\") passed")
