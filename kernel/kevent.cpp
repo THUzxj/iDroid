@@ -1078,19 +1078,24 @@ bool start_helper(bool& started, const char* name, void* (*main)(void*)) {
   return started = true;
 }
 
-// The epoll instance and the threads behind the filters. False if the host lacks room for one:
-// without it knotes would register and never fire, so the call that needs them fails with
-// ENOMEM before it changes anything, and the next one makes those still missing. (libdispatch
-// waits a second and calls again, but ends the process if it was its first call.)
-bool start_threads() {
+// The epoll instance and the threads behind the filters. False if the host lacks room for one
+// (kqueue_create tells its `epoll_error`): without it knotes would register and never fire, so
+// the call that needs them fails with ENOMEM before it changes anything, and the next one makes
+// those still missing. (libdispatch waits a second and calls again, but ends the process if it
+// was its first call.)
+bool start_threads(int* epoll_error = nullptr) {
   if (g_threads_started) return true;
   if (g_epoll < 0 && (g_epoll = epoll_create1(EPOLL_CLOEXEC)) < 0) {
-    logf("ikernel: kevent: no epoll instance: %s", strerror(errno));
+    const int err = errno;
+    logf("ikernel: kevent: no epoll instance: %s", strerror(err));
+    if (epoll_error) *epoll_error = err;
     return false;
   }
-  return g_threads_started = start_helper(g_epoll_started, "epoll", epoll_main) &&
-                             start_helper(g_timer_started, "timer", timer_main) &&
-                             start_helper(g_proc_started, "process watcher", proc_main);
+  // Each on its own: watch_network makes do with those there are.
+  const bool epoll = start_helper(g_epoll_started, "epoll", epoll_main);
+  const bool timer = start_helper(g_timer_started, "timer", timer_main);
+  const bool proc = start_helper(g_proc_started, "process watcher", proc_main);
+  return g_threads_started = epoll && timer && proc;
 }
 
 void kick_timers() {
@@ -2544,7 +2549,7 @@ void watch_processes() {
 
 bool watch_network(int fd) {
   KevHold h;
-  if (!start_threads()) return false;
+  start_threads();  // it needs only one of them, and a later call makes those that failed
   kick_timers();
   if (fd < 0) return true;  // periodic checks only
   epoll_event ev{};
@@ -2560,7 +2565,9 @@ bool is_kqueue(int fd) {
 
 trap::Sys kqueue_create() {
   KevHold h;
-  if (!start_threads()) return trap::Sys::fail(d::ENOMEM_);
+  int epoll_error = 0;
+  if (!start_threads(&epoll_error))
+    return trap::Sys::fail(epoll_error ? d::err(epoll_error) : d::ENOMEM_);
   for (int pass = 0; pass < 2; ++pass) {
     if (pass == 1 && reclaim_closed_kqs() == 0) break;
     for (int i = 0; i < kMaxKqs; ++i) {

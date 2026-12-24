@@ -104,7 +104,8 @@ namespace trap {
 static std::atomic<bool> g_necp_watch{false};
 static std::atomic<int> g_necp_ticks{0};
 bool necp_has_route_watch() { return g_necp_watch.load(std::memory_order_acquire); }
-void necp_route_event() {}
+static std::atomic<int> g_necp_events{0};
+void necp_route_event() { g_necp_events.fetch_add(1, std::memory_order_acq_rel); }
 void necp_route_tick() { g_necp_ticks.fetch_add(1, std::memory_order_acq_rel); }
 bool icmp_poll_err_is_readable(int) { return false; }
 bool copy_in(void* dst, uint64_t src, size_t n) {
@@ -286,11 +287,23 @@ bool epoll_retried(int) {
   auto first = kevent::kqueue_create();
   setrlimit(RLIMIT_NOFILE, &was);
   auto second = kevent::kqueue_create();
-  if (first.err != darwin::ENOMEM_ || second.err) {
+  if (first.err != darwin::EMFILE_ || second.err) {
     printf("  kqueue: errno %d then %d\n", first.err, second.err);
     return false;
   }
   return filters_fire(second.v0);
+}
+
+// Route changes are told while another helper thread is missing.
+bool network_without(int n) {
+  using namespace idroid;
+  g_fail_creation = n;
+  int fds[2];
+  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) || !kevent::watch_network(fds[0])) return false;
+  (void)!write(fds[1], "x", 1);
+  for (int i = 0; i < 200 && !trap::g_necp_events.load(); ++i) sleep_ms(10);
+  close(fds[1]);
+  return trap::g_necp_events.load() > 0;
 }
 
 // A process that has only some of its helpers forks: the child has none and makes them all.
@@ -321,6 +334,7 @@ int main() {
   check_in_child(helper_retried_by_kevent, 374, "kevent_qos fails without its helpers, then works");
   check_in_child(helper_retried_by_kevent, 375, "kevent_id fails without its helpers, then works");
   check_in_child(epoll_retried, 0, "an epoll instance that failed is made by the next call");
+  for (int n = 1; n < 3; ++n) check_in_child(network_without, n, "a route change is told without helper");
   for (int n = 1; n < 3; ++n) check_in_child(partial_then_fork, n, "a fork child makes all its helpers");
   if (getenv("ONLY_HELPERS")) return failures ? 1 : 0;
 
