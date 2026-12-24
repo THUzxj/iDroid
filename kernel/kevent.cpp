@@ -1089,10 +1089,9 @@ bool start_threads(int* epoll_error = nullptr) {
     const int err = errno;
     logf("ikernel: kevent: no epoll instance: %s", strerror(err));
     if (epoll_error) *epoll_error = err;
-    return false;
   }
   // Each on its own: watch_network makes do with those there are.
-  const bool epoll = start_helper(g_epoll_started, "epoll", epoll_main);
+  const bool epoll = g_epoll >= 0 && start_helper(g_epoll_started, "epoll", epoll_main);
   const bool timer = start_helper(g_timer_started, "timer", timer_main);
   const bool proc = start_helper(g_proc_started, "process watcher", proc_main);
   return g_threads_started = epoll && timer && proc;

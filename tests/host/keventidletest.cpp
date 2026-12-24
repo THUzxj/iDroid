@@ -306,6 +306,22 @@ bool network_without(int n) {
   return trap::g_necp_events.load() > 0;
 }
 
+// Without an epoll instance routes are still looked at every 3 s.
+bool network_without_epoll(int) {
+  using namespace idroid;
+  int fds[2];
+  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK)) return false;
+  rlimit was{};
+  getrlimit(RLIMIT_NOFILE, &was);
+  rlimit none{0, was.rlim_max};
+  setrlimit(RLIMIT_NOFILE, &none);
+  trap::g_necp_watch = true;
+  const bool watched = kevent::watch_network(fds[0]);
+  setrlimit(RLIMIT_NOFILE, &was);
+  for (int i = 0; i < 500 && !trap::g_necp_ticks.load(); ++i) sleep_ms(10);
+  return !watched && trap::g_necp_ticks.load() > 0;
+}
+
 // A process that has only some of its helpers forks: the child has none and makes them all.
 bool partial_then_fork(int n) {
   using namespace idroid;
@@ -335,6 +351,7 @@ int main() {
   check_in_child(helper_retried_by_kevent, 375, "kevent_id fails without its helpers, then works");
   check_in_child(epoll_retried, 0, "an epoll instance that failed is made by the next call");
   for (int n = 1; n < 3; ++n) check_in_child(network_without, n, "a route change is told without helper");
+  check_in_child(network_without_epoll, 0, "routes are looked at without an epoll instance");
   for (int n = 1; n < 3; ++n) check_in_child(partial_then_fork, n, "a fork child makes all its helpers");
   if (getenv("ONLY_HELPERS")) return failures ? 1 : 0;
 
