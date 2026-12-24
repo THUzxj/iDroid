@@ -563,6 +563,11 @@ func TestUDIFDictionaryLimit(t *testing.T) {
 			break
 		}
 	}
+	// A packet that claims 4 bytes more than its data takes: the reader goes on with those 4.
+	claims := dictOf(28)
+	h := 12 + 4*(int(claims[12])+1)
+	binary.BigEndian.PutUint16(claims[h+3:], binary.BigEndian.Uint16(claims[h+3:])+4)
+	claims = xzWithBlocks(claims, dictOf(40))
 	lzmaHead := append([]byte{0x5d, 0xff, 0xff, 0xff, 0x7f}, bytes.Repeat([]byte{0xff}, 8)...)
 	for _, tc := range []struct {
 		name string
@@ -575,6 +580,7 @@ func TestUDIFDictionaryLimit(t *testing.T) {
 		{"a second xz stream of 4 GiB", append(dictOf(28), dictOf(40)...), 2 * len(want), false},
 		{"a third, after zeroes", slices.Concat(dictOf(28), dictOf(28), make([]byte, 8), dictOf(40)), 3 * len(want), false},
 		{"a file of 4 GiB in an xz of 64 MiB", holds, len(file), true},
+		{"4 GiB after a packet that claims too much", claims, 2 * len(want), false},
 		{"LZMA of 2 GiB", append(lzmaHead, make([]byte, 64)...), 512, false},
 	} {
 		var before, after runtime.MemStats
@@ -588,4 +594,12 @@ func TestUDIFDictionaryLimit(t *testing.T) {
 			t.Errorf("%s: allocated %d MB", tc.name, n>>20)
 		}
 	}
+}
+
+// xzWithBlocks is an xz stream of the blocks of a and b, without its index and footer.
+func xzWithBlocks(a, b []byte) []byte {
+	blocks := func(s []byte) []byte {
+		return s[12 : len(s)-12-4*(int(binary.LittleEndian.Uint32(s[len(s)-8:]))+1)]
+	}
+	return slices.Concat(a[:12], blocks(a), blocks(b))
 }
