@@ -36,6 +36,7 @@ PREBUILT_TESTS="
   semtest
   sysvsemtest
   stattest
+  surfaceexittest
   threadinfotest
   torchtest
   vulkanadapttest
@@ -103,6 +104,7 @@ HOST_TESTS="
   gpuperftest
   cputopotest
   iosurfacetest
+  surfaceexittest
   avcseektest
   carplaytouchtest
   videosurfacetest
@@ -285,6 +287,7 @@ if [ -x "$CXX" ]; then
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
+  link_test surfaceexittest -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/surfaceexittest.cpp "$OBJ/iosurface.o" "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o"
   link_test avcseektest     tests/host/avcseektest.cpp
   link_test carplaytouchtest tests/host/carplaytouchtest.cpp
   link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"

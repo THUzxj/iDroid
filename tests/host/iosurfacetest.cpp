@@ -124,6 +124,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 #endif
 }
 }  // namespace trap
+namespace proc { int32_t self_pid() { return getpid(); } }
 namespace ipc {
 uint32_t g_next_port = 0;
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }

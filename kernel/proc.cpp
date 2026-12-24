@@ -425,6 +425,8 @@ void finish_cleanup(int slot, int task, int32_t pid) {
     if (p.pid != pid || (p.task_gone && !p.cleanup_pending)) return;
   }
   ipc::task_destroy(task, pid);
+  // Once pid 1 is gone a process comes here that still runs its last steps: it keeps its surfaces.
+  if (!g->procs[0].exited) iosurface::process_gone(pid);
   shm::Hold h(g->lock);
   Proc& p = g->procs[slot];
   if (p.pid != pid) return;
@@ -1477,9 +1479,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   trap::end_open_exec();
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
-  iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
+  iosurface::reset();
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(resolved, &exe)) {
