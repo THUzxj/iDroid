@@ -49,6 +49,50 @@ func TestInstallEntries(t *testing.T) {
 	}
 }
 
+// The System volume's links decide where a cryptex goes, but not out of the root.
+func TestCryptexStaysInRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name, link, at string
+		ok             bool
+	}{
+		{"no link", "", "private/preboot/Cryptexes/OS", true},
+		{"a link in the root", "System/Volumes/Preboot", "System/Volumes/Preboot/Cryptexes/OS", true},
+		{"a link out of it", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, outside := t.TempDir(), t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "private"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(root, "private/preboot")
+			if tc.link != "" {
+				if err := os.MkdirAll(filepath.Join(root, tc.link), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../"+tc.link, link); err != nil {
+					t.Fatal(err)
+				}
+			} else if !tc.ok {
+				if err := os.Symlink(outside, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := mkdirInRoot(root, filepath.Join(root, "private/preboot/Cryptexes/OS"))
+			if (err == nil) != tc.ok {
+				t.Error(err)
+			}
+			if tc.ok {
+				if st, err := os.Stat(filepath.Join(root, tc.at)); err != nil || !st.IsDir() {
+					t.Error("no directory at", tc.at, err)
+				}
+			}
+			if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+				t.Errorf("outside the root: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
 // A small volume exercises the worker ordering without any firmware fixtures.
 type testVolume struct {
 	dirs  map[uint64][]apfs.Entry
