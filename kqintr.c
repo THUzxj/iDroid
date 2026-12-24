@@ -44,13 +44,13 @@ static void wait_one(const char *key, int q, int use64) {
 
 int main(void) {
   waiter = pthread_self();
-  int q = kqueue();
+  int q = kqueue(), q64 = kqueue();  // XNU keeps the two forms of the call to a queue each
   action(on_signal, 0);
   wait_one("handler", q, 0);
-  wait_one("handler, kevent64", q, 1);
+  wait_one("handler, kevent64", q64, 1);
   action(on_signal, SA_RESTART);
   wait_one("handler with SA_RESTART", q, 0);
-  wait_one("handler with SA_RESTART, kevent64", q, 1);
+  wait_one("handler with SA_RESTART, kevent64", q64, 1);
   action(SIG_IGN, 0);
   wait_one("ignored", q, 0);
   action(on_signal, 0);
