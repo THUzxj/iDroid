@@ -278,6 +278,34 @@ func TestExtractPreservesSetuidAndSetgid(t *testing.T) {
 	}
 }
 
+// Where names differ only in case to the volume but not to the host, a link can meet a folder
+// whose files are still queued: they must not follow it.
+func TestExtractLinkDoesNotReplaceDirectory(t *testing.T) {
+	outside, dest := t.TempDir(), t.TempDir()
+	v := testVolume{
+		dirs: map[uint64][]apfs.Entry{
+			1: {{ID: 3, Name: "x", Type: uint16(types.DT_DIR)}},
+			2: {{ID: 4, Name: "x", Type: uint16(types.DT_LNK)}},
+			3: {{ID: 5, Name: "file", Type: uint16(types.DT_REG)}},
+		},
+		links: map[uint64]string{4: outside},
+		files: map[uint64]*apfs.File{3: {Mode: 0o755}, 5: {Mode: 0o644}},
+	}
+	e := &extractor{jobs: make(chan fileJob, 1), first: map[uint64]*fileTarget{}}
+	if err := e.dir(v, 1, dest, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.dir(v, 2, dest, "", nil); err == nil {
+		t.Error("a link replaced a directory")
+	}
+	if err := e.unpack(v, make([]byte, 64), <-e.jobs); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "file")); err == nil {
+		t.Error("wrote through the link")
+	}
+}
+
 func TestExtractAPFSSafety(t *testing.T) {
 	outside := t.TempDir()
 	outsideFile := filepath.Join(t.TempDir(), "target.txt")

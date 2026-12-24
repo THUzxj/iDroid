@@ -382,7 +382,7 @@ func (e *extractor) dirWalk(r volumeReader, id uint64, dest, rel string, stop <-
 			if err != nil {
 				return fmt.Errorf("%s: %w", childRel, err)
 			}
-			os.Remove(path)
+			unlink(path)
 			if err := os.Symlink(target, path); err != nil {
 				return err
 			}
@@ -466,6 +466,20 @@ func (e *extractor) unpack(r volumeReader, buf []byte, job fileJob) error {
 	return nil
 }
 
+// unlink makes way for a link. Unlike os.Remove it leaves an empty folder: the files and the
+// mode it is still to be given would go where the link points.
+func unlink(path string) error {
+	for {
+		err := syscall.Unlink(path)
+		if err == nil {
+			return nil
+		}
+		if err != syscall.EINTR { // as os.Remove does
+			return &os.PathError{Op: "unlink", Path: path, Err: err}
+		}
+	}
+}
+
 // Android may deny hard links to an app. A copy needs the complete file too.
 func linkOrCopy(from, to string) error {
 	err := os.Link(from, to)
@@ -473,7 +487,7 @@ func linkOrCopy(from, to string) error {
 		return nil
 	}
 	// A denied link may not have checked whether the destination exists.
-	if removeErr := os.Remove(to); removeErr != nil && !os.IsNotExist(removeErr) {
+	if removeErr := unlink(to); removeErr != nil && !os.IsNotExist(removeErr) {
 		return removeErr
 	}
 	if os.IsExist(err) && os.Link(from, to) == nil {

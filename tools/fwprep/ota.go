@@ -284,7 +284,7 @@ func (w *otaWriter) entry(a *aaReader, e *aaEntry) error {
 			w.dirs = append(w.dirs, dirMode{path: p, mode: mode})
 		}
 	case 'L':
-		os.Remove(p)
+		unlink(p)
 		return os.Symlink(e.link, p)
 	case 'F':
 		mode := entryMode(e, 0o644) | 0o600

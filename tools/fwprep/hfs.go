@@ -920,7 +920,7 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 						continue
 					}
 				}
-				os.Remove(p)
+				unlink(p)
 				if err := os.Symlink(string(target), p); err != nil {
 					fail(err)
 				}

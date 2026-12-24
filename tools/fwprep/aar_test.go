@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -241,6 +242,37 @@ func TestArchiveLargeBlobSkipFailsOnShortStream(t *testing.T) {
 	}
 	if _, err := a.Next(); err == nil {
 		t.Fatal("expected error skipping truncated 1<<63 blob")
+	}
+}
+
+// A link in the place of a folder, whose mode is set last: not on what the link points to.
+func TestOTALinkDoesNotReplaceDirectory(t *testing.T) {
+	dir := aaHeader("YAA1", aaUint("TYP", 1, 'D'), aaString("PAT", "x"), aaUint("MOD", 2, 0o777))
+	for _, tc := range []struct{ name, path, links string }{
+		{"symbolic link", "x", ""},
+		{"links.txt", "link", "=link\n+x\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outside := filepath.Join(t.TempDir(), "outside")
+			if err := os.Mkdir(outside, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			link := aaHeader("YAA1", aaUint("TYP", 1, 'L'), aaString("PAT", tc.path), aaString("LNK", outside))
+			w := &otaWriter{dest: t.TempDir(), sem: make(chan struct{}, 1)}
+			err := w.payload(bytes.NewReader(pbzStored('m', append(slices.Clone(dir), link...), 1024)))
+			if err == nil {
+				err = w.links([]byte(tc.links))
+			}
+			if err == nil {
+				t.Error("a link replaced a directory")
+				err = w.finish()
+			}
+			if st, serr := os.Stat(outside); serr != nil {
+				t.Fatal(serr)
+			} else if st.Mode().Perm() != 0o700 {
+				t.Errorf("a directory outside is now %v (%v)", st.Mode(), err)
+			}
+		})
 	}
 }
 
