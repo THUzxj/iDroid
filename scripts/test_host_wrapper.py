@@ -91,6 +91,7 @@ EXPECTED_HOST_ORDER = [
     "tsdtest",
     "pacgatest",
     "shmtest",
+    "lockreusetest",
     "inocachetest",
     "procpathtest",
     "fchmodexttest",
