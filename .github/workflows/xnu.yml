@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: [macos-15-intel, macos-26-intel, macos-26, xcode-27]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -21,7 +21,7 @@ jobs:
         run: |
           sw_vers; uname -a
           for t in circle modrefs kqintr; do
-            xcrun -sdk macosx clang -arch arm64 -O1 -g $t.c -o $t
+            xcrun -sdk macosx clang -arch $(uname -m) -O1 -g $t.c -o $t
             for i in 1 2; do ./$t > $t.$i 2>&1; echo "status $?" >> $t.$i; done
             cmp $t.1 $t.2 && echo "== $t: two runs agree" || diff $t.1 $t.2 || true
             sed "s/^/$t| /" $t.1
