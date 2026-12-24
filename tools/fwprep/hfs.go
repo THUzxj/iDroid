@@ -187,11 +187,16 @@ func apfsUsed(img *image) (need, used int64, err error) {
 // used once.
 func apfsNeed(r volumeReader, top uint64) (need, used int64, err error) {
 	sizes := map[uint64]int64{} // each file opened once, however many names it has
+	walked := map[uint64]bool{}
 	var walk func(id uint64, depth int) error
 	walk = func(id uint64, depth int) error {
 		if depth > 256 {
 			return errors.New("APFS folders too deep")
 		}
+		if walked[id] { // as extract does (dirWalk)
+			return errors.New("an APFS folder in two places")
+		}
+		walked[id] = true
 		entries, err := r.ReadDirID(id)
 		if err != nil {
 			return err
