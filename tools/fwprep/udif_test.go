@@ -7,11 +7,13 @@ import (
 	"compress/zlib"
 	"crypto/rand"
 	"encoding/binary"
+	"hash/crc32"
 	"io"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -532,5 +534,42 @@ func TestAPFSPartitionMalformedGPT(t *testing.T) {
 	m := make([]byte, 4)
 	if _, err := part.ReadAt(m, 32); err != nil || string(m) != "NXSB" {
 		t.Fatalf("magic = %q, err = %v", m, err)
+	}
+}
+
+// A chunk's xz or LZMA header may ask for a dictionary of gigabytes, whatever the chunk holds.
+func TestUDIFDictionaryLimit(t *testing.T) {
+	want := bytes.Repeat([]byte("dictionary"), 100)
+	// dictOf is an xz stream of want whose block header says this dictionary size.
+	dictOf := func(code byte) []byte {
+		b := compressXZ(t, want)
+		h := b[12 : 12+4*(int(b[12])+1)]
+		at := bytes.Index(h, []byte{0x21, 1})
+		h[at+2] = code
+		binary.LittleEndian.PutUint32(h[len(h)-4:], crc32.ChecksumIEEE(h[:len(h)-4]))
+		return b
+	}
+	lzmaHead := append([]byte{0x5d, 0xff, 0xff, 0xff, 0x7f}, bytes.Repeat([]byte{0xff}, 8)...)
+	for _, tc := range []struct {
+		name string
+		in   []byte
+		out  int
+		ok   bool
+	}{
+		{"xz of 64 MiB", dictOf(28), len(want), true},
+		{"xz of 4 GiB", dictOf(40), len(want), false},
+		{"a second xz stream of 4 GiB", append(dictOf(28), dictOf(40)...), 2 * len(want), false},
+		{"LZMA of 2 GiB", append(lzmaHead, make([]byte, 64)...), 512, false},
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := udifDecode(udifLZMA, tc.in, make([]byte, tc.out))
+		runtime.ReadMemStats(&after)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+		if n := after.TotalAlloc - before.TotalAlloc; n > 256<<20 {
+			t.Errorf("%s: allocated %d MB", tc.name, n>>20)
+		}
 	}
 }

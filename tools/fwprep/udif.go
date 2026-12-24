@@ -17,8 +17,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
+	"math/bits"
 	"sort"
 	"sync"
 
@@ -382,9 +384,12 @@ func udifDecode(kind uint32, in, out []byte) error {
 	case udifLZMA:
 		var err error
 		if bytes.HasPrefix(in, []byte("\xfd7zXZ\x00")) {
+			if xzDictOver(in, udifMaxCompressedChunk) {
+				return errors.New("xz dictionary exceeds size limit")
+			}
 			r, err = xz.NewReader(bytes.NewReader(in))
 		} else {
-			r, err = lzma.NewReader(bytes.NewReader(in))
+			r, err = lzma.ReaderConfig{DictCap: udifMaxCompressedChunk}.NewReader(bytes.NewReader(in))
 		}
 		if err != nil {
 			return err
@@ -403,6 +408,34 @@ func udifDecode(kind uint32, in, out []byte) error {
 		return errors.New("compressed chunk has trailing data")
 	}
 	return nil
+}
+
+// xzDictOver is whether a block of the xz streams in b asks for a dictionary of more than limit
+// bytes. The reader allocates what is asked for, up to 4 GiB, and Go clears all of it when it
+// uses that memory again: a few chunks of a hundred bytes would take several gigabytes. A block's
+// header is at a multiple of 4 bytes: its size, flags, the sizes these say it has, the filter
+// (LZMA2 is the only one read) and a CRC-32.
+func xzDictOver(b []byte, limit int64) bool {
+	for ; len(b) >= 8; b = b[4:] {
+		n := 4 * int(b[0])
+		if n == 0 || n+4 > len(b) || b[1]&0x3f != 0 {
+			continue
+		}
+		f := b[2:n]
+		for range bits.OnesCount8(b[1]) {
+			_, k := binary.Uvarint(f)
+			f = f[max(k, 0):]
+		}
+		id, k := binary.Uvarint(f)
+		if id != 0x21 || len(f) < k+2 {
+			continue
+		}
+		dict, err := lzma.DecodeDictCap(f[k+1])
+		if err == nil && dict > limit && crc32.ChecksumIEEE(b[:n]) == binary.LittleEndian.Uint32(b[n:]) {
+			return true
+		}
+	}
+	return false
 }
 
 // adcDecode undoes Apple Data Compression, an LZ77 of three kinds of op: a literal run
