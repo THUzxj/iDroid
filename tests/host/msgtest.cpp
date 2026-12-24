@@ -2122,6 +2122,7 @@ static void receive_rights_in_circles() {
   uint32_t p = port(), wp = watch(p);
   check(in_t([&] { return send_right(p, p, 16 /*MOVE_RECEIVE*/); }) && dead(wp),
         "circle: a port sent to itself is sent, and dead");
+  ipc::port_deallocate(wp);
 
   // p's right goes into q's queue, then q's into p's, which t still has a send right to.
   p = port();
@@ -2147,6 +2148,8 @@ static void receive_rights_in_circles() {
   trap::Ctx ctx{};
   check(in_t([&] { return ipc::mach_msg(ctx, a); }) == ipc::MACH_MSG_SUCCESS && dead(wp) && dead(wq),
         "circle: two ports in each other's queues are dead");
+  ipc::port_deallocate(wp);
+  ipc::port_deallocate(wq);
 
   // Out-of-circle nesting is untouched: r in s's queue, s in u's, and all come out again.
   const uint32_t r = port(), s1 = port(), u = port(), wr = watch(r), ws = watch(s1);
