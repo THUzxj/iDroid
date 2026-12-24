@@ -152,6 +152,7 @@ struct Port {
   bool interest_queued;       // a callback waits unread at the wake port: it says it all
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
   uint32_t recv_moves;  // bumped each time the receive right leaves its holder (or dies)
+  uint32_t in_queue_of;  // the port whose queue holds the message carrying the receive right (0: none)
   uint32_t nsets;       // number of port sets containing this port
   Msg* head;
   Msg* tail;
@@ -1079,7 +1080,10 @@ void notify_send_once(uint32_t id) {
 void release_right(uint32_t id, uint32_t gen, uint8_t right) {
   if (!id || id == kDead || !port_alive(id, gen)) return;
   if (right == R_SEND) drop_send(id);
-  else if (right == R_RECEIVE) kill_port(id);
+  else if (right == R_RECEIVE) {
+    g->ports[id].in_queue_of = 0;
+    kill_port(id);
+  }
   else if (right == R_SEND_ONCE) notify_send_once(id);
 }
 
@@ -1109,6 +1113,30 @@ void destroy_msg(Msg* m) {
   shm::free(m->descs);
   m->free_body();
   shm::free(m);
+}
+
+// Destroys the messages of a queue whose port ends. Their receive rights end more ports, whose
+// messages carry receive rights in turn, for as many ports as a task cares to nest: those
+// messages wait in the list of the outermost call, so the stack holds two ports and not all of
+// them (a task's end runs on its parent's observer thread, launchd's mostly). As in XNU, a port
+// that a message carries ends, and says so, before the port whose queue held the message.
+thread_local Msg** t_doomed_end = nullptr;  // where that list ends (null: no call is running)
+void destroy_queue(Msg* msgs) {
+  if (!msgs) return;
+  Msg** end = &msgs->next;
+  while (*end) end = &(*end)->next;  // not Port::tail: a process killed under the lock may have left it wrong
+  if (t_doomed_end) {
+    *t_doomed_end = msgs;
+    t_doomed_end = end;
+    return;
+  }
+  t_doomed_end = end;
+  while (Msg* m = msgs) {
+    msgs = m->next;
+    if (!msgs) t_doomed_end = &msgs;
+    destroy_msg(m);
+  }
+  t_doomed_end = nullptr;
 }
 
 static __attribute__((noinline)) void log_message_strings(const Msg* m) {
@@ -1149,12 +1177,53 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
   if (n) logf("    strings: %s", out);
 }
 
+// Calls f(port) for each receive right message `m` carries.
+template <typename F>
+void each_receive_right(const Msg* m, F f) {
+  auto one = [&](uint32_t port, uint8_t right) {
+    if (right == R_RECEIVE && port && port != kDead) f(port);
+  };
+  for (uint32_t i = 0; i < m->ndesc; ++i) {
+    const Desc& d = m->descs[i];
+    if (d.type == 0 || d.type == 4) one(d.port, d.right);
+    else if (d.type == 2 && d.count && d.rights[0] == R_RECEIVE)  // one disposition for them all
+      for (uint32_t k = 0; k < d.count; ++k) one(d.ports[k], d.rights[k]);
+  }
+}
+
+// Whether `m`, once in port `id`'s queue, would be in a queue that only `m` itself leads to: the
+// receive right it carries is that of `id`, or of a port whose queue holds `id`'s, and so on.
+// Nobody could ever receive it, and the ports would outlive every task.
+bool queue_would_loop(uint32_t id, const Msg* m) {
+  bool loops = false, may = false;
+  each_receive_right(m, [&](uint32_t port) {
+    loops |= port == id;
+    may |= g->ports[port].head != nullptr;  // else nothing is in its queue, `id`'s right neither
+  });
+  if (loops || !may || !g->ports[id].in_queue_of) return loops;
+  // The rights `m` carries are in no queue yet, so only the end of the chain can be one of them.
+  // A task's end can send as many messages as it has ports (their port-destroyed requests), all
+  // under one hold of the lock, so none may look far: a queue this deep in others is taken for a
+  // circle (XNU has no such limit; a right is one or two queues deep in practice).
+  constexpr uint32_t kMaxNested = 256;
+  uint32_t outermost = id;
+  for (uint32_t n = 0; g->ports[outermost].in_queue_of; ++n) {
+    if (n == kMaxNested) return true;
+    outermost = g->ports[outermost].in_queue_of;
+  }
+  each_receive_right(m, [&](uint32_t port) { loops |= port == outermost; });
+  return loops;
+}
+
 void enqueue(uint32_t id, Msg* m) {
   Port& p = g->ports[id];
-  if (!p.alive) {
+  // XNU lets no circle of ports and messages form either: the message is destroyed, with the
+  // rights in it, and its sender is told it was sent.
+  if (!p.alive || queue_would_loop(id, m)) {
     destroy_msg(m);
     return;
   }
+  each_receive_right(m, [&](uint32_t port) { g->ports[port].in_queue_of = id; });
   ILOG(kTrap, "  enqueue id %u -> port %u (recv task %d, hook task %d, in %u sets, queued %u)", m->id, id,
        p.recv_task, p.hook_task, p.nsets, p.count);
   if (log_on(Log::kTrap)) log_message_strings(m);
@@ -1251,10 +1320,7 @@ void kill_port(uint32_t id, bool wake_self) {
   p.head = nullptr;
   p.tail = nullptr;
   p.count = 0;
-  while (Msg* m = msgs) {
-    msgs = m->next;
-    destroy_msg(m);
-  }
+  destroy_queue(msgs);
   p.sp_armed = 0;
   wake_senders(id);
   if (notify_alive(ns)) notify_send_once(ns.port);
@@ -1363,6 +1429,7 @@ uint32_t insert_in(int t, uint32_t id, uint32_t gen, uint8_t right) {
   if (right == R_SEND) e->send_urefs++;
   else if (right == R_RECEIVE) {
     e->recv = true;
+    p.in_queue_of = 0;
     // Incoming MOVE_RECEIVE and PORT_DESTROYED transfers preserve delivery even at or
     // above kMaxTaskRecvPorts; set_recv_task still counts them so local allocations stay blocked.
     set_recv_task(p, t);
@@ -4395,6 +4462,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (a.send_size < 24) return MACH_SEND_MSG_TOO_SMALL;
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
     uint32_t remote_disp = a.bits & 0x1F;
+    // The header takes send rights only: a receive right moved by it would go to nobody.
+    if (remote_disp == 16 || ((a.bits >> 8) & 0x1F) == 16) return MACH_SEND_INVALID_HEADER;
     const bool has_send_timeout = (a.options & 0x10 /*MACH_SEND_TIMEOUT*/) != 0;
     const bool send_notify = (a.options & 0x80 /*MACH_SEND_NOTIFY*/) != 0;
     const bool send_nonblock = has_send_timeout && a.timeout_ms == 0;

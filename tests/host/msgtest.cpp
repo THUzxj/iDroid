@@ -2088,6 +2088,170 @@ static void mod_refs_bounds() {
   ipc::port_destroy(me, set);
 }
 
+// Receive rights that lead back to their own queue: nobody can ever receive them, so the message
+// is destroyed with them and the ports end, as XNU ends them, instead of staying in the
+// system-wide table after their task. And rights nested deep, one port in the next one's queue,
+// end without a stack frame for each.
+static void* destroy_task(void* arg) {
+  const int t = *static_cast<int*>(arg);
+  ipc::task_destroy(t, ipc::pid_of_task(t));
+  return nullptr;
+}
+static void receive_rights_in_circles() {
+  const int me = ipc::current_task();
+  const int t = ipc::task_create_for_spawn(7501, me);
+  // A send right of this task's to port `name` of t's, to see it die by.
+  auto watch = [&](uint32_t name) {
+    uint32_t out = 0, disp = 0;
+    ipc::port_extract_right(t, 7501, name, 20 /*MAKE_SEND*/, &out, &disp);
+    return out;
+  };
+  auto dead = [](uint32_t name) {
+    uint32_t type = 0;
+    return ipc::port_type(name, &type) == 0 && type == ipc::TYPE_DEAD_NAME;
+  };
+  // Works as task t for one call of `f`.
+  auto in_t = [&](auto f) {
+    ipc::become_task(t);
+    auto r = f();
+    ipc::become_task(me);
+    return r;
+  };
+  auto port = [&] { return in_t([] { return ipc::port_allocate(1); }); };
+
+  uint32_t p = port(), wp = watch(p);
+  check(in_t([&] { return send_right(p, p, 16 /*MOVE_RECEIVE*/); }) && dead(wp),
+        "circle: a port sent to itself is sent, and dead");
+
+  // p's right goes into q's queue, then q's into p's, which t still has a send right to.
+  p = port();
+  uint32_t q = port();
+  wp = watch(p);
+  uint32_t wq = watch(q);
+  check(in_t([&] {
+          ipc::port_insert_right(p, p, 20);
+          return send_right(q, p, 16);
+        }) && !dead(wp), "circle: a port in another's queue lives");
+  // send_right makes its send right (MAKE_SEND), so q's message goes to p by hand.
+  uint8_t msg[24 + 4 + 12] = {};
+  const uint32_t one = 1;
+  memcpy(msg + 24, &one, 4);
+  memcpy(msg + 28, &q, 4);
+  msg[28 + 10] = 16;
+  ipc::MsgArgs a{};
+  a.options = 1;
+  a.bits = 0x80000000u | 19 /*COPY_SEND*/;
+  a.send_size = sizeof msg;
+  a.remote = p;
+  a.buf = reinterpret_cast<uint64_t>(msg);
+  trap::Ctx ctx{};
+  check(in_t([&] { return ipc::mach_msg(ctx, a); }) == ipc::MACH_MSG_SUCCESS && dead(wp) && dead(wq),
+        "circle: two ports in each other's queues are dead");
+
+  // Out-of-circle nesting is untouched: r in s's queue, s in u's, and all come out again.
+  const uint32_t r = port(), s1 = port(), u = port(), wr = watch(r), ws = watch(s1);
+  check(in_t([&] { return send_right(s1, r, 16) && send_right(u, s1, 16); }) && !dead(wr) && !dead(ws),
+        "circle: nested receive rights are no circle");
+  auto take = [&](uint32_t from) {
+    uint8_t b[128] = {};
+    uint32_t size = 0, name = 0;
+    if (ipc::receive_into(from, 2, reinterpret_cast<uint64_t>(b), sizeof b, &size) == 0) memcpy(&name, b + 28, 4);
+    return name;
+  };
+  const uint32_t r2 = in_t([&] { return take(take(u)); });
+  check(r2 && in_t([&] { return send_right(r2, u, 16); }) && !dead(wr),
+        "circle: received again, they can be sent the other way round");
+
+  // Each other's port-destroyed port: the second one's right would go where the first's waits.
+  p = port(), q = port(), wp = watch(p), wq = watch(q);
+  in_t([&] {
+    uint32_t prev = 0;
+    ipc::port_request_notification(p, 69 /*PORT_DESTROYED*/, 0, q, 21 /*MAKE_SEND_ONCE*/, &prev);
+    return ipc::port_request_notification(q, 69, 0, p, 21, &prev);
+  });
+
+  // The header takes no receive right: it would go to nobody.
+  const uint32_t h = port(), wh = watch(h);
+  a.bits = 16;
+  a.send_size = 24;
+  a.remote = h;
+  check(in_t([&] { return ipc::mach_msg(ctx, a); }) == ipc::MACH_SEND_INVALID_HEADER,
+        "circle: MOVE_RECEIVE of the destination is MACH_SEND_INVALID_HEADER");
+
+  // The look for a circle is short however deep the ports are nested (a task's end sends one
+  // message for each port-destroyed request it leaves, all under one hold of the lock): a queue
+  // more than 256 deep in others takes no more receive rights that have messages of their own.
+  auto nest = [&](int levels) {
+    uint32_t in = port(), at = in, r = port();
+    for (int i = 0; i < levels; ++i) {
+      const uint32_t out = port();
+      in_t([&] { if (at == in) ipc::port_insert_right(in, in, 20); return send_right(out, at, 16); });
+      at = out;
+    }
+    const uint32_t seen = watch(r);
+    in_t([&] {
+      send_empty(r, 20);  // MAKE_SEND
+      a.bits = 0x80000000u | 19;
+      a.send_size = sizeof msg;
+      a.remote = in;
+      memcpy(msg + 28, &r, 4);
+      return ipc::mach_msg(ctx, a);
+    });
+    const bool ended = dead(seen);
+    in_t([&] { return ipc::port_mod_refs(at, 1, -1); });
+    ipc::port_deallocate(seen);
+    return ended;
+  };
+  check(!nest(200) && nest(300), "circle: no look further than 256 queues out");
+
+  // The deaths are told in XNU's order: a port that a message carried before the one that had the
+  // message, and what is in the inner queues after the rest of the outer one.
+  const uint32_t told = ipc::port_allocate(1);
+  uint32_t order[4], names[4], prev = 0;  // 0 in 1's queue; 1, then 2, in 3's
+  for (int i = 0; i < 4; ++i) {
+    order[i] = port();
+    names[i] = watch(order[i]);
+    ipc::port_request_notification(names[i], 72 /*DEAD_NAME*/, 0, told, 21, &prev);
+  }
+  in_t([&] {
+    send_right(order[1], order[0], 16);
+    send_right(order[3], order[1], 16);
+    send_right(order[3], order[2], 16);
+    return ipc::port_mod_refs(order[3], 1, -1);
+  });
+  bool in_order = true;
+  for (const int i : {1, 2, 0, 3}) {
+    uint8_t b[128] = {};
+    uint32_t size = 0, name = 0;
+    if (ipc::receive_into(told, 2, reinterpret_cast<uint64_t>(b), sizeof b, &size) == 0) memcpy(&name, b + 32, 4);
+    in_order &= name == names[i];
+  }
+  check(in_order, "circle: nested ports' deaths are told in XNU's order");
+  for (const uint32_t n : names) ipc::port_deallocate(n), ipc::port_deallocate(n);
+  ipc::port_destroy(me, told);
+
+  // As many ports nested as one task may have, ended on a stack as small as a helper thread's.
+  uint32_t inner = port();
+  const uint32_t wi = watch(inner);
+  bool nested = true;
+  for (uint32_t i = 1; i < ipc::kMaxTaskRecvPorts && nested; ++i) {
+    const uint32_t outer = port();
+    nested = outer && in_t([&] { return send_right(outer, inner, 16); });
+    inner = outer;
+  }
+  check(nested && !dead(wi), "circle: ports nested one in the next");
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 256 * 1024);
+  pthread_t th;
+  int arg = t;
+  if (pthread_create(&th, &attr, destroy_task, &arg) != 0) fatal("msgtest: no thread");
+  pthread_join(th, nullptr);
+  check(dead(wi) && dead(wr) && dead(ws) && dead(wh), "circle: the task's end reaches the innermost");
+  check(dead(wp) && dead(wq), "circle: two ports, each the other's port-destroyed port, end with their task");
+  for (uint32_t n : {wp, wq, wr, ws, wh, wi}) ipc::port_deallocate(n);
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "--bootstrap-lifecycle-only")) {
     shm::init();
@@ -2119,6 +2283,7 @@ int main(int argc, char** argv) {
   descriptor_validation(port);
   receive_copyout_failure();
   mod_refs_bounds();
+  receive_rights_in_circles();
 
   sender_test(port);
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
