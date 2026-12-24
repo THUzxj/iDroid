@@ -269,6 +269,74 @@ static bool readable(int fd, int ms = 0) {
 
 // Simulate Network.bindSocket with loopback only. No test traffic leaves
 // the machine. The real Wi-Fi link rejects loopback addresses (wifitest).
+// The answer to SO_ATTACH_FILTER, or 0 for the kernel's own.
+static int filter_error;
+extern "C" int __real_setsockopt(int, int, int, const void*, socklen_t);
+extern "C" int __wrap_setsockopt(int fd, int level, int opt, const void* value, socklen_t len) {
+  if (filter_error && level == SOL_SOCKET && opt == SO_ATTACH_FILTER) {
+    errno = filter_error;
+    return -1;
+  }
+  return __real_setsockopt(fd, level, opt, value, len);
+}
+
+// Newer kernels refuse an app's filter on a TCP socket with EPERM: the port opens without it, and
+// accept must turn a stranger away.
+static void carplay_unfiltered() {
+  auto open = [](int type) { return static_cast<int>(call(B_socket, {2, uint64_t(type), 0}).v0); };
+  auto close_socket = [](int fd) {
+    trap::net_fd_closed(fd);
+    close(fd);
+  };
+  auto bind_zero = [](int fd) {
+    darwin_in(kAddr, 0, 0);
+    return call(B_bind, {uint64_t(fd), G(kAddr), 16}).err;
+  };
+  const uint32_t ip = htonl(INADDR_LOOPBACK);
+  wifi::active = {ip, htonl(0xff000000), ip, 9, 1};
+  wifi::bind_result = wifi::BindResult::kConfirmed;
+  strcpy(g_exe_path, "/usr/libexec/airplayd");
+  filter_error = ENOMEM;
+  int refused = open(SOCK_STREAM);
+  check("another filter error still fails the TCP bind", bind_zero(refused) == darwin::err(ENOMEM));
+  close_socket(refused);
+  filter_error = EPERM;
+  int udp = open(SOCK_DGRAM);
+  check("UDP does not bind without its filter", bind_zero(udp) == darwin::err(EPERM));
+  close_socket(udp);
+  for (bool explicit_bind : {true, false}) {
+    int listener = open(SOCK_STREAM);
+    check("TCP callback opens without a filter", (!explicit_bind || !bind_zero(listener)) &&
+          !call(B_listen, {uint64_t(listener), 2}).err);
+    sockaddr_in local{};
+    socklen_t len = sizeof local;
+    check("unfiltered callback has only the local IPv4",
+          !getsockname(listener, reinterpret_cast<sockaddr*>(&local), &len) &&
+          local.sin_addr.s_addr == ip && local.sin_port);
+    for (bool stranger : {true, false}) {
+      sockaddr_in from{};
+      from.sin_family = AF_INET;
+      from.sin_addr.s_addr = stranger ? htonl(0x7f000002) : ip;
+      int peer = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      bool arrived = !bind(peer, reinterpret_cast<sockaddr*>(&from), sizeof from) &&
+                     !connect(peer, reinterpret_cast<sockaddr*>(&local), sizeof local) &&
+                     send(peer, "x", 1, MSG_NOSIGNAL) == 1 && readable(listener, 1000);
+      check("connection reached the unfiltered callback", arrived);
+      if (arrived) {
+        auto r = call(B_accept, {uint64_t(listener), 0, 0});
+        check(stranger ? "refuse a stranger without a filter" : "accept the display after a stranger",
+              stranger ? r.err == darwin::err(ECONNABORTED) : !r.err);
+        if (!r.err) close_socket(static_cast<int>(r.v0));
+      }
+      close(peer);
+    }
+    close_socket(listener);
+  }
+  filter_error = 0;
+  wifi::active = {};
+  strcpy(g_exe_path, "/data/local/tmp/idroid/socktest");
+}
+
 static void carplay_callbacks() {
   auto close_socket = [](int fd) {
     trap::net_fd_closed(fd);
@@ -1068,6 +1136,7 @@ int main() {
   socket_buffer_sizes();
 
   carplay_callbacks();
+  carplay_unfiltered();
 
   // Exercise the Mac socket snapshots with a private table.
   static tcp_endpoints::Bucket buckets[tcp_endpoints::kBuckets]{};

@@ -2486,7 +2486,8 @@ int route_carplay(int fd, const Address& dst, std::vector<uint8_t>* control = nu
 
 // Keep the negotiated receiver as the only possible source, even before a
 // TCP accept or the first datagram on the sender's ephemeral clock socket.
-// The filter is on our own IPv4 socket and needs no privileged packet socket.
+// The filter is on our own IPv4 socket and needs no privileged packet socket,
+// but newer kernels refuse it to an app on TCP (see bind_guest).
 bool filter_carplay_peer(int fd, uint32_t peer) {
   sock_filter code[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(SKF_NET_OFF + 12)),
@@ -2520,7 +2521,15 @@ Sys bind_guest(int fd, Address& addr) {
   }
   auto meta = socket_meta(fd, false);
   if (!meta || !scope_carplay(fd, *meta, link)) return Sys::fail(d::err(ENETUNREACH));
-  if (!filter_carplay_peer(fd, link.peer)) return Sys::fail(d::err(errno));
+  if (!filter_carplay_peer(fd, link.peer)) {
+    // A kernel with "tcp: restrict SO_ATTACH_FILTER to priv users" lets no app filter a TCP
+    // socket (EPERM). The port is then open to whoever reaches it, and accept_socket turns
+    // away all but the peer; a datagram socket has no such check and still needs the filter.
+    int e = errno, type = 0;
+    socklen_t len = sizeof type;
+    if (e != EPERM || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM)
+      return Sys::fail(d::err(e));
+  }
   Sys result = ordinary();
   if (!result.err) meta->carplay_callback.store(true, std::memory_order_release);
   return result;
