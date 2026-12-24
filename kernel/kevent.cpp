@@ -313,7 +313,6 @@ void wl_hash_insert(uint64_t id, int kq) {
 }
 
 int g_epoll = -1;
-pthread_t g_epoll_thread;
 constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
 auto& g_waiting = g_t->waiting;
@@ -326,8 +325,8 @@ uint64_t g_timer_wake_mono_ns = UINT64_MAX;
 std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
 std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
-pthread_t g_timer_thread;
-bool g_threads_started = false;
+bool g_epoll_started, g_timer_started, g_proc_started;  // the helper threads that run (g_lock)
+bool g_threads_started = false;                         // all of them
 bool g_wl_watch_armed = false;  // guarded by g_lock: run wl_watchdog() while workloops are active
 
 inline void mark_tracked_fd(int fd) {
@@ -1041,7 +1040,6 @@ void proc_scan() {
   if (n) flush();
 }
 
-pthread_t g_proc_thread;
 // Process-private and sticky: a fork inherits the parent's value but gets a different
 // guest pid. Exec keeps the pid and may still have children to look after.
 std::atomic<int32_t> g_proc_watch_pid{0};
@@ -1070,13 +1068,29 @@ void* proc_main(void*) {
   return nullptr;
 }
 
-void start_threads() {
-  if (g_threads_started) return;
-  g_threads_started = true;
-  g_epoll = epoll_create1(EPOLL_CLOEXEC);
-  create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
-  create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
-  create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
+bool start_helper(bool& started, const char* name, void* (*main)(void*)) {
+  if (started) return true;
+  pthread_t t;
+  if (int err = create_host_thread(&t, nullptr, main, nullptr)) {
+    logf("ikernel: kevent: no %s thread: %s", name, strerror(err));
+    return false;
+  }
+  return started = true;
+}
+
+// The epoll instance and the threads behind the filters. False if the host lacks room for one:
+// without it knotes would register and never fire, so the call that needs them fails with
+// ENOMEM before it changes anything, and the next one makes those still missing. (libdispatch
+// waits a second and calls again, but ends the process if it was its first call.)
+bool start_threads() {
+  if (g_threads_started) return true;
+  if (g_epoll < 0 && (g_epoll = epoll_create1(EPOLL_CLOEXEC)) < 0) {
+    logf("ikernel: kevent: no epoll instance: %s", strerror(errno));
+    return false;
+  }
+  return g_threads_started = start_helper(g_epoll_started, "epoll", epoll_main) &&
+                             start_helper(g_timer_started, "timer", timer_main) &&
+                             start_helper(g_proc_started, "process watcher", proc_main);
 }
 
 void kick_timers() {
@@ -2509,7 +2523,7 @@ void reset_after_fork() {
   reset_queues(false);
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
-  g_threads_started = false;
+  g_threads_started = g_epoll_started = g_timer_started = g_proc_started = false;
 }
 
 void reset_after_exec() {
@@ -2530,7 +2544,7 @@ void watch_processes() {
 
 bool watch_network(int fd) {
   KevHold h;
-  start_threads();
+  if (!start_threads()) return false;
   kick_timers();
   if (fd < 0) return true;  // periodic checks only
   epoll_event ev{};
@@ -2546,7 +2560,7 @@ bool is_kqueue(int fd) {
 
 trap::Sys kqueue_create() {
   KevHold h;
-  start_threads();
+  if (!start_threads()) return trap::Sys::fail(d::ENOMEM_);
   for (int pass = 0; pass < 2; ++pass) {
     if (pass == 1 && reclaim_closed_kqs() == 0) break;
     for (int i = 0; i < kMaxKqs; ++i) {
@@ -2619,6 +2633,7 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
     int out = 0;
     KevHold h;
+    if (!start_threads()) return trap::Sys::fail(d::ENOMEM_);
     int wkq = find_workloop(a[0], true);
     if (wkq < 0) return trap::Sys::fail(d::ENOMEM_);
     for (int i = 0; i < nchanges; ++i) {
@@ -2650,7 +2665,7 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
   bool done_now = false;
   {
     KevHold h;
-    start_threads();
+    if (!start_threads()) return trap::Sys::fail(d::ENOMEM_);
     if (flags & (KEVENT_FLAG_WORKQ | KEVENT_FLAG_WORKQ_MANAGER)) kq = workq_kq();
     else kq = kq_from_fd(static_cast<int>(a[0]));
     if (kq < 0) return trap::Sys::fail(d::EBADF_);

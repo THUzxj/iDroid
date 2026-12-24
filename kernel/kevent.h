@@ -15,7 +15,8 @@ constexpr int kMaxKqs = 4096;
 trap::Sys kqueue_create();
 bool is_kqueue(int fd);
 bool is_internal_fd(int fd);
-// Register the process's NECP notification source on the existing epoll thread.
+// Register the process's NECP notification source on the existing epoll thread. False if it
+// cannot, or if a helper thread it needs cannot be made.
 bool watch_network(int fd);
 // After publishing a child or registering an EVFILT_PROC, enable the local
 // process watcher. Safe before kqueue creation and while holding a table lock.
