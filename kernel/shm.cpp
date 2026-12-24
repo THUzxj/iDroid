@@ -200,8 +200,9 @@ bool thread_alive(uint32_t tid, uint32_t seen) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return errno != ENOENT && errno != ESRCH;  // cannot tell: assume it runs
   ssize_t n = read(fd, buf, sizeof buf - 1);
+  const int e = errno;
   close(fd);
-  if (n <= 0) return false;
+  if (n <= 0) return n == 0 || e != ESRCH;  // ESRCH: it ended after the open
   buf[n] = 0;
   const char* paren = strrchr(buf, ')');
   if (!paren || paren[1] != ' ') return true;
