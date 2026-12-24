@@ -678,3 +678,61 @@ func TestHFSExtractPreventsCyclesAndSymlinkEscapes(t *testing.T) {
 		t.Fatalf("cyclic need() = %d; want 12288", got)
 	}
 }
+
+// A file hard link whose inode is a folder is left out, as one to nothing is.
+func TestHFSFileLinkToFolder(t *testing.T) {
+	be := binary.BigEndian
+	const block, node = 512, 4096
+	disk := make([]byte, 4*block+2*node)
+	hdr := disk[1024:]
+	copy(hdr, "H+")
+	be.PutUint32(hdr[40:], block)
+	be.PutUint32(hdr[44:], uint32(len(disk)/block))
+	be.PutUint64(hdr[272:], 2*node) // the catalog: a header node and a leaf
+	be.PutUint32(hdr[272+16:], 4)
+	be.PutUint32(hdr[272+20:], 2*node/block)
+	head, leaf := disk[4*block:], disk[4*block+node:]
+	be.PutUint32(head[24:], 1)
+	be.PutUint16(head[32:], node)
+	be.PutUint32(head[36:], 2)
+	leaf[8] = 0xff
+	at := 14
+	for i, r := range []struct {
+		parent, id uint32
+		name, kind string
+	}{
+		{hfsRootID, 16, "\x00\x00\x00\x00HFS+ Private Data", ""},
+		{16, 17, "iNode5", ""},
+		{hfsRootID, 18, "link", "hlnkhfs+"},
+	} {
+		units := utf16BE(r.name)
+		be.PutUint16(leaf[10:], uint16(i+1))
+		be.PutUint16(leaf[node-2*(i+1):], uint16(at))
+		be.PutUint16(leaf[at:], uint16(6+len(units)))
+		be.PutUint32(leaf[at+2:], r.parent)
+		be.PutUint16(leaf[at+6:], uint16(len(units)/2))
+		copy(leaf[at+8:], units)
+		data := leaf[at+8+len(units):]
+		data[1] = 1 // a folder
+		at += 8 + len(units) + 88
+		if r.kind != "" {
+			data[1] = 2
+			be.PutUint32(data[44:], 5) // the link's inode number
+			at += 248 - 88
+		}
+		be.PutUint32(data[8:], r.id)
+		copy(data[48:], r.kind)
+		be.PutUint16(leaf[node-2*(i+2):], uint16(at))
+	}
+	v, err := openHFS(bytes.NewReader(disk), int64(len(disk)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "out")
+	if err := v.extract(dest, nil); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dest); err != nil || len(entries) != 0 {
+		t.Errorf("unpacked %v, %v", entries, err)
+	}
+}

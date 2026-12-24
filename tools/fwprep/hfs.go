@@ -822,7 +822,7 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 		switch {
 		case strings.HasPrefix(e.name, "\x00\x00\x00\x00HFS+ Private Data"):
 			for _, f := range u.children[e.id] {
-				if _, err := fmt.Sscanf(f.name, "iNode%d", &n); err == nil {
+				if _, err := fmt.Sscanf(f.name, "iNode%d", &n); err == nil && !f.folder {
 					u.inodes[n] = f
 				}
 			}
