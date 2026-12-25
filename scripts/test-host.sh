@@ -13,7 +13,7 @@ sh tests/host/triagelogtest.sh
 # Keep these lists one test per line so concurrent PRs adding host tests do not
 # collide on a single line. PREBUILT_TESTS is sorted; HOST_TESTS preserves the
 # original execution order, and locktest stays last at run time because callers
-# check its final "done" line (and local mode execs it).
+# check its final "done" line.
 PREBUILT_TESTS="
   bluetoothaudiotest
   bluetoothtest
@@ -235,7 +235,7 @@ if [ -x "$CXX" ]; then
                           -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
                           tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o"
-  link_test socktest       -Wl,--wrap=unlink,--wrap=fopen,--wrap=setsockopt tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
+  link_test socktest       -Wl,--wrap=unlink,--wrap=fopen,--wrap=sendmsg,--wrap=getifaddrs,--wrap=setsockopt tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test netiftest      tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
@@ -361,7 +361,7 @@ fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    -Wl,--wrap=unlink,--wrap=fopen,--wrap=setsockopt tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
+    -Wl,--wrap=unlink,--wrap=fopen,--wrap=sendmsg,--wrap=getifaddrs,--wrap=setsockopt tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/memobjsparsetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -761,9 +761,25 @@ if [ "$TARGET" = local ]; then
     "build/host/$t"
   done
   build/host/workqtest
-  exec build/host/locktest
+  set -- build/host/locktest
+else
+  push_host_tests
+  for t in $HOST_TESTS; do
+    adb shell "/data/local/tmp/idroid/$t"
+  done
+  set -- adb shell /data/local/tmp/idroid/locktest
 fi
-push_host_tests
-for t in $HOST_TESTS locktest; do
-  adb shell "/data/local/tmp/idroid/$t"
-done
+
+# Earlier tests also print "done". Check only locktest's stdout and keep its exit status.
+lock_log=$(mktemp)
+trap 'rm -rf "$OBJ" "$lock_log"' EXIT
+status=0
+"$@" >"$lock_log" || status=$?
+cat "$lock_log"
+[ "$status" -eq 0 ] || exit "$status"
+cr=$(printf '\r')
+if LC_ALL=C grep -Fxq -e done -e "done$cr" "$lock_log"; then
+  exit 0
+fi
+echo "test-host.sh: locktest did not print done" >&2
+exit 1

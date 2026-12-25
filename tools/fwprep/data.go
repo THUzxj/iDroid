@@ -90,6 +90,9 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 			"ForceNoBuddy": true, "SetupDone": true}); err != nil {
 			return err
 		}
+		if err := seedWatchRestore(root); err != nil {
+			return err
+		}
 	}
 	if isTV(root) {
 		if _, err := os.Stat(filepath.Join(root, "System/Library/CoreServices/BreadBoard.app")); os.IsNotExist(err) {
@@ -532,8 +535,19 @@ func markMigrated(root, v string) error {
 func makeDisk(root, ikernel string) error {
 	disks := filepath.Join(filepath.Dir(root), "disks")
 	image := filepath.Join(disks, "disk0s1")
-	if info, err := os.Stat(image); err == nil && info.Size() > 0 {
-		return nil
+	// An interrupted run can leave a full-size sparse image before newfs_apfs runs.
+	if info, err := os.Lstat(image); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular disk image", image)
+		}
+		if checkDiskHeader(image) == nil {
+			return nil
+		}
+		if err := os.Remove(image); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	if err := os.MkdirAll(disks, 0o755); err != nil {
 		return err
@@ -545,6 +559,7 @@ func makeDisk(root, ikernel string) error {
 	err = f.Truncate(128 << 30) // sparse
 	f.Close()
 	if err != nil {
+		os.Remove(image)
 		return err
 	}
 	// A scratch directory of its own: a system booted on this root keeps its state in the
@@ -559,14 +574,25 @@ func makeDisk(root, ikernel string) error {
 	cmd.Dir = filepath.Dir(root)
 	out, err := cmd.CombinedOutput()
 	os.RemoveAll(scratch)
-	magic := make([]byte, 4)
-	if g, e := os.Open(image); e == nil {
-		g.ReadAt(magic, 32)
-		g.Close()
-	}
-	if string(magic) != "NXSB" {
+	if checkDiskHeader(image) != nil {
 		os.Remove(image)
 		return fmt.Errorf("newfs_apfs did not format disk0s1 (%v): %s", err, lastLines(out, 10))
+	}
+	return nil
+}
+
+func checkDiskHeader(image string) error {
+	f, err := os.Open(image)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := f.ReadAt(magic[:], 32); err != nil {
+		return fmt.Errorf("reading APFS container magic: %w", err)
+	}
+	if string(magic[:]) != "NXSB" {
+		return errors.New("missing APFS container magic (NXSB)")
 	}
 	return nil
 }
@@ -598,6 +624,11 @@ func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
 	// What an earlier prune disabled, back on; then this device's, which a watch keeps of them.
 	for _, label := range launchdReenabledLabels {
 		delete(disabled, label)
+	}
+	if watch {
+		// Older watch roots disabled healthlited because it requires a
+		// 125/3 Mach timebase. ikernel now scales host ticks to 24 MHz.
+		delete(disabled, "com.apple.healthlited")
 	}
 	for _, label := range disabledLabels(watch) {
 		if restored[label] {
@@ -924,4 +955,34 @@ func seedRecordingCodec(root string) error {
 		return err
 	}
 	return guest.Rename(tmp, replayKitFlags)
+}
+
+// seedWatchRestore finishes local setup on an unpaired watch. On Watch7,1
+// (24S118), MTSystemStateListener reads the pairedsync progress even after
+// Carousel has finished startup. With no restore from a paired phone it stays
+// unready and MTTimerServer times out. Never replace an existing sync domain.
+func seedWatchRestore(root string) error {
+	if !isWatch(root) {
+		return nil
+	}
+	dir := filepath.Join(root, "private/var/mobile/Library/Preferences")
+	path := filepath.Join(dir, "com.apple.pairedsync.plist")
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		return err
+	}
+	var setup struct{ ForceNoBuddy, SetupDone bool }
+	b, err := os.ReadFile(filepath.Join(dir, "com.apple.nanobuddy.plist"))
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+	if _, err := plist.Unmarshal(b, &setup); err != nil || !setup.ForceNoBuddy || !setup.SetupDone {
+		return nil
+	}
+	b, err = plist.Marshal(map[string]any{
+		"PSYWatchSyncState": map[string]any{"version": 1, "syncProgressState": 3, "globalProgress": 1.0},
+	}, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, b)
 }
