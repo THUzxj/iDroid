@@ -278,7 +278,7 @@ if [ -x "$CXX" ]; then
   link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   # The system calls' own entry (trap::bsd). What it could reach and this test does not (the
   # loader, gpu, threads) is left unresolved.
-  link_test keventvnodetest -Wl,--unresolved-symbols=ignore-all tests/host/keventvnodetest.cpp kernel/bsd.cpp "$OBJ"/*.o
+  link_test keventvnodetest -Wl,--wrap=inotify_init1,--wrap=inotify_add_watch -Wl,--unresolved-symbols=ignore-all tests/host/keventvnodetest.cpp kernel/bsd.cpp "$OBJ"/*.o
   link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test keventdeletetest tests/host/keventdeletetest.cpp
   link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/kevent.o"
@@ -513,6 +513,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/keventvnodetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all \
+    -Wl,--wrap=inotify_init1,--wrap=inotify_add_watch \
     tests/host/keventvnodetest.cpp kernel/bsd.cpp $(for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net cellular \
       commpage counter cred darwin device_id diskimage fileport hostlink identity iokit iosurface ipc kevent log \
       memobj mig path proc rlimit sandbox scaler sem sensors shm signals sysv_sem torch vm wifi; do

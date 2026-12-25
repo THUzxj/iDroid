@@ -6,14 +6,19 @@
 #include <fcntl.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <thread>
 
+#include "../../kernel/kevent.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
@@ -39,8 +44,29 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 
 using namespace idroid;
 
+// The host's refusals, made here: using its instances up would take them from every other
+// process of the user's.
+bool no_instance, no_watch;
+extern "C" {
+int __real_inotify_init1(int flags);
+int __real_inotify_add_watch(int fd, const char* path, uint32_t mask);
+int __wrap_inotify_init1(int flags) {
+  if (!no_instance) return __real_inotify_init1(flags);
+  errno = EMFILE;
+  return -1;
+}
+int __wrap_inotify_add_watch(int fd, const char* path, uint32_t mask) {
+  if (!no_watch) return __real_inotify_add_watch(fd, path, mask);
+  errno = ENOSPC;
+  return -1;
+}
+}
+
 namespace {
 
+// The NOTE_*, EV_* and EVFILT_* values and struct kevent's layout are those of Darwin's
+// <sys/event.h>; the numbers of close (6), kqueue (362) and kevent (363) those of XNU's
+// syscalls.master (kernel/gen).
 enum : uint32_t { kDelete = 0x1, kWrite = 0x2, kExtend = 0x4, kAttrib = 0x8, kLink = 0x10, kRename = 0x20, kAll = 0x3f };
 enum : uint16_t { kAdd = 0x1, kRemove = 0x2, kClear = 0x20 };
 constexpr int16_t kVnode = -4;
@@ -132,6 +158,9 @@ int run(bool polled) {
   check(notes(kq2, kWrite, kWait) == kWrite, "a write inside it: written alone");
   fchmod(f, 0600);
   check(notes(kq2, kAttrib, kWait) == kAttrib, "chmod: attributes");
+  fchmod(f, 0640);
+  if (pwrite(f, "z", 1, 0) != 1) return 1;
+  check(notes(kq2, kAttrib | kWrite, kWait) == (kAttrib | kWrite), "chmod and a write at once: both");
   if (rename(file, moved) != 0) return 1;
   check(notes(kq2, kRename, kWait) & kRename, "rename");
   check(notes(kq, kWrite, kWait) == kWrite, "the folder of a renamed file is written");
@@ -163,6 +192,20 @@ int run(bool polled) {
   check(notes(kq2, kWrite, kQuiet) == 0, "and its watch is gone with it");
   check(change(kq2, d, kAdd, kWrite) == EBADF, "a closed descriptor is EBADF");
 
+  // A folder's links are the folders in it.
+  snprintf(moved, sizeof moved, "%s/d", dir);
+  d = open(dir, O_RDONLY | O_DIRECTORY);
+  check(change(kq, d, kAdd | kClear, kAll) == 0, "a folder is watched for everything");
+  mkdir(moved, 0755);
+  check(notes(kq, kWrite | kLink, kWait) == (kWrite | kLink), "a folder made in it: written, and its link count");
+  fchmod(d, 0750);
+  check(notes(kq, kAttrib, kWait) == kAttrib, "then its chmod: attributes alone");
+  snprintf(file, sizeof file, "%s/e", dir);
+  if (rename(moved, file) != 0) return 1;
+  check(notes(kq, kWrite, kWait) == kWrite, "a folder in it renamed: written alone");
+  rmdir(file);
+  call(6, static_cast<uint64_t>(d));
+
   // Written right after it is made and watched: the host's file times may not have moved.
   constexpr int kNew = 20;
   int kq3 = static_cast<int>(call(362).v0), fresh[kNew], told = 0;
@@ -185,6 +228,123 @@ int run(bool polled) {
   rmdir(sub);
   rmdir(dir);
   return 0;
+}
+
+int temp_file() {
+  char name[600];
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  snprintf(name, sizeof name, "%s/keventvnode-XXXXXX", tmp);
+  int fd = mkstemp(name);
+  unlink(name);
+  return fd;
+}
+
+void refused_watch() {
+  const int kq = static_cast<int>(call(362).v0), f = temp_file();
+  no_watch = true;
+  check(change(kq, f, kAdd | kClear, kAll) == 0, "a file the host refuses to watch is taken");
+  check(!has_inotify(), "no instance is kept for it");
+  no_watch = false;
+  check(write(f, "x", 1) == 1 && notes(kq, kWrite, 5000) & kWrite, "and it is polled");
+  call(6, static_cast<uint64_t>(f));
+  call(6, static_cast<uint64_t>(kq));
+}
+
+void replaced() {
+  const int kq = static_cast<int>(call(362).v0), f = temp_file();
+  {
+    kevent::FdReplacement replacing(f);
+    check(change(kq, f, kAdd | kClear, kAll) == EBADF, "a descriptor being replaced is EBADF");
+  }
+  check(change(kq, f, kAdd | kClear, kAll) == 0, "and is watched afterwards");
+  call(6, static_cast<uint64_t>(f));
+  call(6, static_cast<uint64_t>(kq));
+}
+
+int64_t now_ms() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000ll + t.tv_nsec / 1000000;
+}
+
+// A folder that changes without a pause must not hold up the process's other events. The longest
+// time between two turns of a 10 ms timer beside one, in ms.
+int64_t busy_folder(bool watched) {
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char dir[512];
+  snprintf(dir, sizeof dir, "%s/keventvnode-XXXXXX", tmp);
+  if (!mkdtemp(dir)) return -1;
+  const int kq = static_cast<int>(call(362).v0), timers = static_cast<int>(call(362).v0);
+  const int d = open(dir, O_RDONLY | O_DIRECTORY);
+  if (watched) check(change(kq, d, kAdd | kClear, kWrite) == 0, "a busy folder is watched");
+  // Many watches make each event dearer.
+  int more[200];
+  for (int& q : more) {
+    q = static_cast<int>(call(362).v0);
+    if (watched) change(q, d, kAdd | kClear, kWrite);
+  }
+  std::atomic<bool> stop{false};
+  std::thread churn[4];
+  for (int t = 0; t < 4; ++t)
+    churn[t] = std::thread([&, t] {
+      char name[600];
+      snprintf(name, sizeof name, "%s/%d", dir, t);
+      while (!stop) {
+        close(open(name, O_CREAT | O_RDWR, 0644));
+        unlink(name);
+      }
+    });
+  Event timer{1, -7, kAdd, 0, 10, 7};  // EVFILT_TIMER, every 10 ms
+  call(363, static_cast<uint64_t>(timers), reinterpret_cast<uint64_t>(&timer), 1);
+  int64_t worst = 0, last = now_ms(), end = last + 3000;
+  while (last < end) {
+    Event e{};
+    int64_t ts[2] = {3, 0};
+    call(363, static_cast<uint64_t>(timers), 0, 0, reinterpret_cast<uint64_t>(&e), 1, reinterpret_cast<uint64_t>(ts));
+    const int64_t t = now_ms();
+    if (t - last > worst) worst = t - last;
+    last = t;
+  }
+  stop = true;
+  for (auto& t : churn) t.join();
+  call(6, static_cast<uint64_t>(d));
+  for (int q : more) call(6, static_cast<uint64_t>(q));
+  call(6, static_cast<uint64_t>(kq));
+  call(6, static_cast<uint64_t>(timers));
+  rmdir(dir);
+  return worst;
+}
+
+// A child must not be left with a copy of its parent's instance, wherever the fork falls.
+void forks() {
+  const int kq = static_cast<int>(call(362).v0), f = temp_file();
+  std::atomic<bool> stop{false};
+  std::thread watcher([&] {
+    while (!stop) {
+      change(kq, f, kAdd | kClear, kAll);
+      change(kq, f, kRemove, 0);
+    }
+  });
+  int kept = 0;
+  for (int i = 0; i < 300; ++i) {
+    kevent::before_fork();
+    pid_t pid = fork();
+    kevent::after_fork(pid == 0);
+    if (pid == 0) {
+      kevent::reset_after_fork();
+      _exit(has_inotify());
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status) ++kept;
+  }
+  stop = true;
+  watcher.join();
+  printf("%d of 300 children kept an instance\n", kept);
+  check(kept == 0, "a fork's child keeps no instance");
+  call(6, static_cast<uint64_t>(f));
+  call(6, static_cast<uint64_t>(kq));
 }
 
 // Whose watches may use the instances that the services leave (proc::watch_files).
@@ -212,14 +372,18 @@ int main() {
   if (run(false)) return 1;
   // One kept would serve the second run too, which then polls nothing.
   check(!has_inotify(), "the instance goes with the last watch");
-  int held = 0, last = 0;
-  while (held < 512 && (last = inotify_init1(IN_CLOEXEC)) >= 0) ++held;
-  if (last < 0) {
-    puts("no inotify instance is left:");
-    if (run(true)) return 1;
-  } else {
-    puts("skip polling: this host allows more inotify instances");
-  }
+  no_instance = true;
+  puts("no inotify instance is left:");
+  if (run(true)) return 1;
+  check(!has_inotify(), "polling holds none");
+  no_instance = false;
+  refused_watch();
+  replaced();
+  const int64_t alone = busy_folder(false), watched = busy_folder(true);
+  printf("a 10 ms timer beside a busy folder: at most %lld ms apart, %lld when it is watched\n",
+         static_cast<long long>(alone), static_cast<long long>(watched));
+  check(alone >= 0 && watched >= 0 && watched < alone + 200, "watching a busy folder does not hold up a timer");
+  forks();
   if (failures) return 1;
   puts("done");
   return 0;

@@ -153,7 +153,7 @@ constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_W
 struct WaitingSocket { int fd; uint64_t serial; };
 
 // What a polled EVFILT_VNODE knote's file was like when last looked at (poll_vnodes).
-struct VnodeSeen { int64_t mtime, ctime; uint64_t name; };
+struct VnodeSeen { int64_t mtime, ctime; uint64_t name; uint32_t mode, uid, gid; };
 
 // Large per-process tables kept on a MADV_WIPEONFORK anonymous mapping rather than .bss:
 // fork() neither write-protects the parent's pages (no COW TLB shootdowns in launchd) nor
@@ -693,11 +693,15 @@ constexpr uint64_t kVnodeEvent = kNetworkEvent | 1;
 
 // EVFILT_VNODE, by the host's inotify: one instance for the process, made with its first
 // watch, and one watch for each file (inotify gives the same one for the same inode).
+// The NOTE_* values are those of Darwin's <sys/event.h>.
 constexpr uint32_t NOTE_DELETE = 0x1, NOTE_WRITE = 0x2, NOTE_EXTEND = 0x4, NOTE_ATTRIB = 0x8,
                    NOTE_LINK = 0x10, NOTE_RENAME = 0x20;
 int g_inotify = -1;
+int g_vnode_watched = 0;  // how many knotes it serves (Knote::vnode_wd > 0)
 
-// Registers a duplicate of `from` out of the guest's way as g_inotify.
+// Registers a duplicate of `from` out of the guest's way as g_inotify. Under g_edge_lock, as all
+// that opens or closes a descriptor of the instance: a fork between would copy one that the
+// child does not know of, and the instance would outlive its last watch here.
 bool place_inotify(int from) {
   int fd = fcntl(from, F_DUPFD_CLOEXEC, kEdgeFdMin);
   if (fd < 0) return false;
@@ -715,20 +719,25 @@ bool place_inotify(int from) {
 void close_inotify(bool ours) {
   if (g_inotify < 0) return;
   // The parent of a fork still has this instance open and registered.
-  if (ours) {
-    epoll_ctl(g_epoll, EPOLL_CTL_DEL, g_inotify, nullptr);
-    proc::watch_files(false);
+  {
+    Hold eh(g_edge_lock);
+    if (ours) epoll_ctl(g_epoll, EPOLL_CTL_DEL, g_inotify, nullptr);
+    close(g_inotify);
+    g_inotify = -1;
   }
-  close(g_inotify);
-  g_inotify = -1;
+  if (ours) proc::watch_files(false);
 }
 
 bool open_inotify() {
   if (g_inotify >= 0) return true;
   if (!proc::watch_files(true)) return false;
-  int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-  bool ok = fd >= 0 && place_inotify(fd);
-  if (fd >= 0) close(fd);
+  bool ok;
+  {
+    Hold eh(g_edge_lock);
+    int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    ok = fd >= 0 && place_inotify(fd);
+    if (fd >= 0) close(fd);
+  }
   if (!ok) proc::watch_files(false);
   return ok;
 }
@@ -767,10 +776,12 @@ void watch_vnode(int i) {
   int wd = open_inotify() ? inotify_add_watch(g_inotify, path, mask) : -1;
   if (wd > 0) {
     k.vnode_wd = wd;
+    ++g_vnode_watched;
     return;
   }
+  if (!g_vnode_watched) close_inotify(true);  // it serves nothing
   k.vnode_wd = kPolled;
-  g_t->vnode_seen[i] = {stat_ns(st.st_mtim), stat_ns(st.st_ctim), vnode_name(fd)};
+  g_t->vnode_seen[i] = {stat_ns(st.st_mtim), stat_ns(st.st_ctim), vnode_name(fd), st.st_mode, st.st_uid, st.st_gid};
   if (g_vnode_polled++ == 0) {
     g_vnode_poll_at = commpage::absolute_time() + ns_to_abs(kVnodePollNs);
     g_timer_seq.fetch_add(1, std::memory_order_release);
@@ -785,15 +796,12 @@ void unwatch_vnode(Knote& k) {
     if (--g_vnode_polled == 0) g_vnode_poll_at = 0;
     return;
   }
-  bool any = false;
+  if (--g_vnode_watched == 0) return close_inotify(true);  // for another process to have
   for (int i = 0; i < g_knote_end; ++i) {
     const Knote& o = g_knotes[i];
-    if (!o.used || o.kev.filter != EVFILT_VNODE || o.vnode_wd <= 0) continue;
-    if (o.vnode_wd == wd) return;
-    any = true;
+    if (o.used && o.kev.filter == EVFILT_VNODE && o.vnode_wd == wd) return;
   }
-  if (any) inotify_rm_watch(g_inotify, wd);
-  else close_inotify(true);  // for another process to have
+  inotify_rm_watch(g_inotify, wd);
 }
 
 // Looks at the files that are polled (g_lock held).
@@ -819,7 +827,10 @@ void poll_vnodes() {
       if (name != seen.name) notes |= NOTE_RENAME;
       seen.name = name;
     }
-    if (!notes) notes = NOTE_ATTRIB;
+    if (!notes || st.st_mode != seen.mode || st.st_uid != seen.uid || st.st_gid != seen.gid) notes |= NOTE_ATTRIB;
+    seen.mode = st.st_mode;
+    seen.uid = st.st_uid;
+    seen.gid = st.st_gid;
     seen.mtime = mtime;
     seen.ctime = ctime;
     k.vnode_size = size;
@@ -834,14 +845,20 @@ void poll_vnodes() {
 // a new link as a change of attributes: the link count tells them apart.
 uint32_t vnode_notes(Knote& k, uint32_t mask, bool named) {
   uint32_t notes = 0;
+  struct stat st;
   if (named) {  // an entry of a watched directory
     if (!(mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))) return 0;
-    return NOTE_WRITE | ((mask & IN_ISDIR) ? NOTE_LINK : 0);
+    notes = NOTE_WRITE;
+    // A folder in it is a link to it (its "..").
+    if ((mask & IN_ISDIR) && fstat(static_cast<int>(k.kev.ident), &st) == 0 && st.st_nlink != k.vnode_links) {
+      if (st.st_nlink) notes |= NOTE_LINK;
+      k.vnode_links = st.st_nlink;
+    }
+    return notes;
   }
   if (mask & IN_MOVE_SELF) notes |= NOTE_RENAME;
   if (mask & IN_DELETE_SELF) notes |= NOTE_DELETE;
   if (!(mask & (IN_MODIFY | IN_ATTRIB))) return notes;
-  struct stat st;
   if (fstat(static_cast<int>(k.kev.ident), &st) != 0) return notes;
   if (mask & IN_MODIFY) {
     notes |= NOTE_WRITE;
@@ -856,29 +873,49 @@ uint32_t vnode_notes(Knote& k, uint32_t mask, bool named) {
   return notes;
 }
 
-// Called with g_lock held when g_inotify is readable.
+// Called with g_lock held when g_inotify is readable. A folder may change faster than this reads,
+// and all other events wait for the lock: it takes one buffer of events (epoll tells of the rest)
+// and goes through the knotes once for all of them.
 void vnode_events() {
   alignas(inotify_event) char buf[4096];
-  for (;;) {
-    ssize_t n = g_inotify < 0 ? 0 : read(g_inotify, buf, sizeof buf);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) return;
-    for (ssize_t at = 0; at < n;) {
-      const auto* ev = reinterpret_cast<const inotify_event*>(buf + at);
-      at += static_cast<ssize_t>(sizeof *ev + ev->len);
-      const bool lost = ev->mask & IN_Q_OVERFLOW;  // events were dropped: any file may have changed
-      for (int i = 0; i < g_knote_end; ++i) {
-        Knote& k = g_knotes[i];
-        if (!k.used || k.dying || k.kev.filter != EVFILT_VNODE || k.vnode_wd <= 0) continue;
-        if (!lost && k.vnode_wd != ev->wd) continue;
-        uint32_t notes = lost ? NOTE_WRITE : vnode_notes(k, ev->mask, ev->len != 0);
-        if (ev->mask & IN_IGNORED) k.vnode_wd = 0;
-        if (!(notes &= k.kev.fflags)) continue;
-        k.p_pending |= notes;
-        activate(i);
-      }
+  struct Changed { int wd; uint32_t self, entries; };  // what happened to a file, and in a folder
+  Changed changed[sizeof buf / sizeof(inotify_event)];
+  int count = 0;
+  bool lost = false, ended = false;  // lost: events were dropped, and any file may have changed
+  const ssize_t n = g_inotify < 0 ? 0 : read(g_inotify, buf, sizeof buf);
+  for (ssize_t at = 0; at < n;) {
+    const auto* ev = reinterpret_cast<const inotify_event*>(buf + at);
+    at += static_cast<ssize_t>(sizeof *ev + ev->len);
+    if (ev->mask & IN_Q_OVERFLOW) {
+      lost = true;
+      continue;
     }
+    int c = 0;
+    while (c < count && changed[c].wd != ev->wd) ++c;
+    if (c == count) changed[count++] = {ev->wd, 0, 0};
+    (ev->len ? changed[c].entries : changed[c].self) |= ev->mask;
   }
+  if (!count && !lost) return;
+  for (int i = 0; i < g_knote_end; ++i) {
+    Knote& k = g_knotes[i];
+    if (!k.used || k.dying || k.kev.filter != EVFILT_VNODE || k.vnode_wd <= 0) continue;
+    uint32_t notes = lost ? NOTE_WRITE : 0;
+    for (int c = 0; c < count; ++c) {
+      if (changed[c].wd != k.vnode_wd) continue;
+      if (changed[c].entries) notes |= vnode_notes(k, changed[c].entries, true);
+      if (changed[c].self) notes |= vnode_notes(k, changed[c].self, false);
+      if (changed[c].self & IN_IGNORED) {
+        k.vnode_wd = 0;
+        --g_vnode_watched;
+        ended = true;
+      }
+      break;
+    }
+    if (!(notes &= k.kev.fflags)) continue;
+    k.p_pending |= notes;
+    activate(i);
+  }
+  if (ended && !g_vnode_watched) close_inotify(true);
 }
 
 void* epoll_main(void*) {
@@ -1430,9 +1467,10 @@ int apply(int kq, const Kev& c) {
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
   // The old host fd is still open between fd_closed and dup2. A private
-  // edge duplicate taken there would keep watching the old file indefinitely.
+  // edge duplicate or an inotify watch taken there would keep watching the old file indefinitely.
   if ((c.flags & EV_ADD) &&
-      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_SOCK)) {
+      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_SOCK ||
+       c.filter == EVFILT_VNODE)) {
     for (int fd : g_replacing)
       if (c.ident == static_cast<uint64_t>(fd)) return d::EBADF_;
   }
@@ -2611,6 +2649,7 @@ int fd_closed(int fd) {
   // while fd is still occupied, then leave fd itself to the caller.
   if (fd >= kEdgeFdMin) {
     if (fd == g_inotify) {
+      Hold eh(g_edge_lock);
       if (!place_inotify(fd)) return d::err(errno);
       epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
     }
@@ -2681,6 +2720,7 @@ static void reset_queues(bool exec) {
   for (int i = 0; i < g_edge_fd_count; ++i) close(g_edge_fds[i]);
   g_edge_fd_count = 0;
   close_inotify(exec);
+  g_vnode_watched = 0;
   g_vnode_polled = 0;
   g_vnode_poll_at = 0;
   g_pw_head = g_pw_tail = 0;
