@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "../../kernel/darwin.h"
+#include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/memobj.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
@@ -33,6 +34,7 @@ void init_status_lock();
 }
 
 using namespace idroid;
+using namespace idroid::gen;  // B_*: the calls' numbers
 
 inline int g_failures = 0;
 inline void expect(const char* what, long long got, long long want) {
@@ -53,8 +55,8 @@ inline long long result(trap::Sys r) { return r.err ? -r.err : static_cast<long 
 
 // Guest memory: the calls take no other address.
 inline uint64_t guest_pages(uint64_t size) {
-  enum { sys_mmap = 197, prot_rw = 3, map_anon_private = 0x1002 };
-  trap::Sys r = call(sys_mmap, 0, size, prot_rw, map_anon_private, static_cast<uint64_t>(-1), 0);
+  enum { prot_rw = 3, map_anon_private = 0x1002 };
+  trap::Sys r = call(B_mmap, 0, size, prot_rw, map_anon_private, static_cast<uint64_t>(-1), 0);
   if (r.err) {
     printf("FAIL mmap: %d\n", r.err);
     exit(1);
@@ -76,6 +78,7 @@ inline void start(const char* name) {
     exit(1);
   }
   path::set_root(root);
+  path::set_shm_parent(root);  // or it is beside the root, for every run the same
   shm::init();
   trap::init_status_lock();
   proc::init_first(getpid());
