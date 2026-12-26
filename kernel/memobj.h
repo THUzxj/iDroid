@@ -98,7 +98,9 @@ bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
 
 // Unprotects any write-protected CoW snapshot range overlapping [addr, addr + len) before
 // host kernel syscalls (read/pread/recv/madvise) write into it. Returns true if any range
-// was unprotected.
+// was unprotected. Call it before the host call: after a fault the call's data can be gone
+// (Linux drops a datagram it could not copy out), and a protected page in the middle of a
+// buffer is no fault but a short read, which a file's reader takes for its end.
 bool prepare_write(uint64_t addr, uint64_t len);
 
 // What mach_vm_region answers: the first region of the guest's that ends above `at`, with its
