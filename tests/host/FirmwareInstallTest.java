@@ -30,6 +30,10 @@ public final class FirmwareInstallTest {
         return true;
     }
 
+    private static File firmware(Context c) {
+        return new File(c.files, "firmware");
+    }
+
     private static Context fresh(Path dir, String name) throws IOException {
         Path home = dir.resolve(name), libs = dir.resolve("libs");
         Files.createDirectories(home.resolve("firmware"));
@@ -55,7 +59,7 @@ public final class FirmwareInstallTest {
             check(images(home, false), "images left after the install");
             check(Files.exists(home.resolve("firmware/tree.im4p")), "the device tree went");
 
-            check(!FirmwareInstall.cleanupPending(c), "a finished cleanup is still pending");
+            check(!FirmwareInstall.cleanupPending(firmware(c)), "a finished cleanup is still pending");
 
             // An image stays behind, as when the app ends in the cleanup: the next boot goes on with it.
             Context cut = fresh(dir, "cut");
@@ -68,15 +72,20 @@ public final class FirmwareInstallTest {
                 } catch (IOException e) { throw new AssertionError(e); }
             };
             check(new FirmwareInstall(cut).run(), "install: " + FirmwareInstall.status.error);
-            check(Files.exists(left) && FirmwareInstall.cleanupPending(cut), "the cleanup is not to be finished");
+            check(Files.exists(left) && FirmwareInstall.cleanupPending(firmware(cut)), "the cleanup is not to be finished");
             Files.delete(inside);
-            FirmwareInstall.finishCleanup(cut);
-            check(images(cut.files.toPath(), false) && !FirmwareInstall.cleanupPending(cut), "the cleanup did not finish");
+            // The app is another device by then, with a download of its own.
+            Path pad = fresh(dir, "cut/ipad").files.toPath();
+            Device.current = Device.PAD;
+            FirmwareInstall.finishCleanup(Device.PHONE, firmware(cut));
+            Device.current = Device.PHONE;
+            check(images(cut.files.toPath(), false) && !FirmwareInstall.cleanupPending(firmware(cut)), "the cleanup did not finish");
+            check(images(pad, true), "the cleanup took another device's download");
             check(Files.exists(cut.files.toPath().resolve("firmware/tree.im4p")), "the device tree went in the cleanup");
 
             // Images no install was done with are not the cleanup's.
             Context fresh = fresh(dir, "download");
-            FirmwareInstall.finishCleanup(fresh);
+            FirmwareInstall.finishCleanup(Device.PHONE, firmware(fresh));
             check(images(fresh.files.toPath(), true), "a download went without an install");
 
             // The finished root cannot take its place: the next attempt still has the download.

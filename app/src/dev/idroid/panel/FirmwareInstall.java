@@ -109,13 +109,14 @@ final class FirmwareInstall {
         status.error = null;
         status.phase = Phase.RUNNING;
         File home = Kernel.home(context), root = new File(home, "root"), staging = staging(context);
+        File firmware = FirmwareDownload.dir(context);
         String libs = context.getApplicationInfo().nativeLibraryDir;
         String lastError = null;
         File socketPath = local == null ? null : new File(home, "ipsw-" + UUID.randomUUID().toString().substring(0, 12) + ".sock");
         try (ParcelFileDescriptor fd = local == null ? null : context.getContentResolver().openFileDescriptor(local, "r")) {
             if (local != null && fd == null) throw new IOException("Cannot open local IPSW");
             ProcessBuilder b = new ProcessBuilder(Pin.wrap(libs + "/libfwprep.so", "install",
-                    "-firmware", FirmwareDownload.dir(context).getPath(),
+                    "-firmware", firmware.getPath(),
                     "-root", staging.getPath(),
                     "-ikernel", libs + "/libikernel.so",
                     "-device", device.model))
@@ -165,9 +166,9 @@ final class FirmwareInstall {
             GuestFiles.cancelAppCryptexBackfill(root);
             if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
             // Before the rename, so that no moment has a root, the images and nothing to say so.
-            if (local == null) cleanupMarker(context).createNewFile();
+            if (local == null) cleanupMarker(firmware).createNewFile();
             if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
-            finishCleanup(context);
+            finishCleanup(device, firmware);
             status.done = total();
             status.phase = Phase.DONE;
             Log.i(TAG, "firmware installed");
@@ -195,33 +196,33 @@ final class FirmwareInstall {
     }
 
     /** Beside the images from just before their root is in place until they are deleted. */
-    private static File cleanupMarker(Context c) {
-        return new File(FirmwareDownload.dir(c), "installed");
+    private static File cleanupMarker(File firmware) {
+        return new File(firmware, "installed");
     }
 
     /** Whether images are left to delete. Only means that where the root is in place (Kernel.hasFirmware). */
-    static boolean cleanupPending(Context c) {
-        return cleanupMarker(c).exists();
+    static boolean cleanupPending(File firmware) {
+        return cleanupMarker(firmware).exists();
     }
 
     /**
-     * Deletes the images of the root in place, all but the device tree. Kernel.boot runs it
-     * again if the app ended first.
+     * Deletes the images in firmware, those of device's root in place, all but the device tree.
+     * Kernel.boot runs it again if the app ended first. It asks for neither here: the app may
+     * have become another device since, whose download is to stay.
      */
-    static void finishCleanup(Context c) {
-        if (!cleanupPending(c)) return;
-        Device device = Device.current(c);
+    static void finishCleanup(Device device, File firmware) {
+        if (!cleanupPending(firmware)) return;
         boolean gone = true;
         for (String member : device.members) {
-            File image = FirmwareDownload.file(c, member);
-            if (image.getName().equals(device.deviceTree())) continue;
-            for (File f : new File[] {image, new File(image.getPath() + ".key")}) {
+            String name = member.substring(member.lastIndexOf('/') + 1);
+            if (name.equals(device.deviceTree())) continue;
+            for (File f : new File[] {new File(firmware, name), new File(firmware, name + ".key")}) {
                 if (f.delete() || !f.exists()) continue;
                 Log.w(TAG, "cannot delete " + f);
                 gone = false;
             }
         }
-        if (gone) cleanupMarker(c).delete();
+        if (gone) cleanupMarker(firmware).delete();
     }
 
     private String integrityError(Device device, String error) {

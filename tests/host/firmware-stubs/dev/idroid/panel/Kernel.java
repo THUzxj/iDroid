@@ -2,5 +2,5 @@
 package dev.idroid.panel;
 
 class Kernel {
-    static java.io.File home(android.content.Context c) { return c.files; }
+    static java.io.File home(android.content.Context c) { return Device.current(c).home(c); }
 }
