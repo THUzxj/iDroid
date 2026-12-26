@@ -3396,6 +3396,10 @@ bool loopback(const sockaddr_storage& ss) {
 // (unprivileged since Linux 5.7), so that nothing from outside is even queued; accept_socket
 // turns away what arrives where it does not.
 Sys listen_socket(int fd, int backlog) {
+  // XNU takes a queue of none, or less, for the longest (kern.ipc.somaxconn, 128). Linux keeps
+  // one connection then: a local socket's next connect waits for an accept, a TCP one's is
+  // dropped and tried again a second later.
+  if (backlog <= 0) backlog = 128;
   int domain = 0;
   socklen_t len = sizeof domain;
   if (auto link = wifi::carplay_link(); link && is_carplay_media_daemon(g_exe_path)) {
@@ -3485,6 +3489,70 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
              (errno == ENETUNREACH || errno == EHOSTUNREACH || errno == EADDRNOTAVAIL || errno == EACCES);
   close(p);
   return bad;
+}
+
+// Dissolves a datagram socket's association, as XNU's connect does before it looks at the new
+// address, and disconnectx. The socket keeps its port, which Linux drops where the connect or a
+// send had chosen it. Returns 0 or a Darwin errno.
+int dissolve(int fd) {
+  sockaddr_storage peer{}, self{};
+  socklen_t peer_len = sizeof peer, self_len = sizeof self;
+  const int own = g_has_loopback ? lo_bound_port(fd) : -1;
+  if (own >= 0 ? !g_lo_peers[own].exchange(0) : getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) != 0)
+    return own >= 0 ? d::err(ENOTCONN) : d::err(errno);
+  const bool named = getsockname(fd, reinterpret_cast<sockaddr*>(&self), &self_len) == 0;
+  sockaddr_storage none{};
+  none.ss_family = AF_UNSPEC;
+  if (connect(fd, reinterpret_cast<const sockaddr*>(&none), sizeof(sockaddr_in)) != 0) return d::err(errno);
+  // The port is at the same place in both families' addresses.
+  auto& in = reinterpret_cast<sockaddr_in&>(self);
+  sockaddr_in now{};
+  socklen_t now_len = sizeof now;
+  if (named && (self.ss_family == AF_INET || self.ss_family == AF_INET6) && in.sin_port &&
+      getsockname(fd, reinterpret_cast<sockaddr*>(&now), &now_len) == 0 && !now.sin_port) {
+    if (self.ss_family == AF_INET) in.sin_addr.s_addr = INADDR_ANY;
+    else reinterpret_cast<sockaddr_in6&>(self).sin6_addr = in6addr_any;
+    (void)bind(fd, reinterpret_cast<const sockaddr*>(&self), self_len);
+  }
+  return 0;
+}
+
+// The type of an Internet socket (one made private for a loopback port included), or -1.
+int inet_type(int fd) {
+  int domain = 0, type = 0;
+  socklen_t n = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &n) != 0) return -1;
+  n = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) != 0) return -1;
+  if (domain == AF_INET || domain == AF_INET6 || (g_has_loopback && lo_bound_port(fd) >= 0)) return type;
+  errno = EOPNOTSUPP;
+  return -1;
+}
+
+// connect(2) of a datagram socket to "an invalid address, such as a null address or an address
+// with the address family set to AF_UNSPEC" is how a Darwin program dissolves the association:
+// it is gone, and the error is answered all the same. 0: not such an address.
+int connect_nowhere(int fd, uint64_t addr, uint32_t size) {
+  uint8_t sa[28] = {};
+  if (size < 2 || !copy_in(sa, addr, std::min<size_t>(size, sizeof sa))) return 0;
+  const uint8_t family = sa[1];
+  const size_t used = family == 2 ? 8 : family == 30 ? sizeof sa : 0;  // up to the address's end
+  if (family && (!used || size < (family == 2 ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)) ||
+                 std::any_of(sa + 2, sa + used, [](uint8_t b) { return b != 0; })))
+    return 0;
+  if (inet_type(fd) != SOCK_DGRAM) return 0;
+  (void)dissolve(fd);
+  return family ? d::EADDRNOTAVAIL_ : d::EAFNOSUPPORT_;
+}
+
+// (fd, association, connection): an association is none in particular (0) or all (-1).
+Sys disconnect_socket(int fd, uint32_t association) {
+  const int type = inet_type(fd);
+  if (type < 0) return Sys::fail(errno == EOPNOTSUPP ? d::EOPNOTSUPP_ : d::err(errno));
+  if (association && association != ~0u) return Sys::fail(d::EINVAL_);
+  if (type == SOCK_STREAM) return host(shutdown(fd, SHUT_RDWR));
+  const int e = dissolve(fd);
+  return e ? Sys::fail(e) : Sys::ok();
 }
 
 Sys connect_socket(int fd, Address& dst) {
@@ -5780,6 +5848,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_bind: case B_connect: case B_connect_nocancel: {
+      if (n != B_bind) {
+        if (int e = connect_nowhere(fd, a[1], static_cast<uint32_t>(a[2]))) {
+          *out = Sys::fail(e);
+          return true;
+        }
+      }
       Address addr;
       int e = addr.read(a[1], a[2], n == B_bind);
       uint8_t fam = 0;
@@ -6021,6 +6095,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
+    case B_disconnectx: *out = disconnect_socket(fd, static_cast<uint32_t>(a[1])); return true;
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;

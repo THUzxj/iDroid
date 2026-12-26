@@ -23,6 +23,7 @@ PREBUILT_TESTS="
   credtest
   darwintest
   deviceidtest
+  fdownertest
   displaygeometrytest
   displayreleasetest
   gpuperftest
@@ -31,6 +32,7 @@ PREBUILT_TESTS="
   keventdeletetest
   keventservicetest
   keygrabtest
+  listenzerotest
   locktest
   logtest
   memwarmtest
@@ -51,6 +53,7 @@ PREBUILT_TESTS="
   surfaceexittest
   threadinfotest
   torchtest
+  udpdisconnecttest
   vulkanadapttest
   vulkanshimtest
   waittest
@@ -64,6 +67,7 @@ HOST_TESTS="
   darwintest
   proccredtest
   fdtest
+  fdownertest
   proclifecycle
   procsignaltest
   airdropenvtest
@@ -71,6 +75,7 @@ HOST_TESTS="
   rlimittest
   socktest
   netiftest
+  udpdisconnecttest
   stattest
   bsdproctest
   procstatparsetest
@@ -78,6 +83,7 @@ HOST_TESTS="
   pkgspawntest
   bundletest
   bluetoothtest
+  listenzerotest
   bluetoothaudiotest
   audiolinktest
   torchtest
@@ -236,7 +242,9 @@ if [ -x "$CXX" ]; then
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
   for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net bsd_proc cellular commpage counter cred darwin device_id diskimage fileport fsevents hostlink \
            identity iokit iosurface ipc kevent log memobj mig path proc rlimit sandbox scaler sem sensors shm signals \
-           sysv_sem sysv_shm torch vm wifi; do
+           sysv_sem sysv_shm torch vm wifi \
+           avc battery bluetooth bluetooth_audio bsd bsd_if bsd_misc bsd_sysctl codesign gpu isa_compat loader mach \
+           pacga threads trap; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
   done
@@ -246,6 +254,8 @@ if [ -x "$CXX" ]; then
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -static -Wl,--gc-sections "$@" -o "build/host/$out"
   }
+  # A test of system calls (tests/host/syscalls.h), with the whole kernel but its main.
+  link_syscall_test() { link_test "$1" "tests/host/$1.cpp" "$OBJ"/*.o kernel/entry.S; }
   link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
   link_test bsdlocktest    tests/host/bsdlocktest.cpp "$OBJ/bsd_lock.o" "$OBJ/darwin.o"
   link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/proclifecycle.cpp "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o" "$OBJ/sysv_shm.o"
@@ -263,14 +273,17 @@ if [ -x "$CXX" ]; then
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
   link_test darwintest     tests/host/darwintest.cpp "$OBJ/darwin.o"
   link_test bluetoothtest  tests/host/bluetoothtest.cpp kernel/bluetooth.cpp
+  link_syscall_test listenzerotest
   link_test bluetoothaudiotest -Wl,-z,separate-code tests/host/bluetoothaudiotest.cpp kernel/bluetooth_audio.cpp \
     "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
   link_test proccredtest   -Wl,--wrap=_ZN6idroid4cred7set_idsERNS0_3IdsENS0_5WhichEjjb \
                           -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
                           tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o"
+  link_syscall_test fdownertest
   link_test socktest       -Wl,--wrap=unlink,--wrap=fopen,--wrap=sendmsg,--wrap=getifaddrs,--wrap=setsockopt tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test netiftest      tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
+  link_syscall_test udpdisconnecttest
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test pkgspawntest  tests/host/pkgspawntest.cpp

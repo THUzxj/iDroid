@@ -1763,6 +1763,30 @@ Sys do_fcntl(const uint64_t* a) {
         return Sys::ok();
       return Sys::fail(d::EBADF_);
     }
+    case 5:     // F_GETOWN
+    case 6: {   // F_SETOWN
+      // Who gets a socket's or a pipe's SIGIO: a process, or a group as a negative number. Kept
+      // with the open description, as the host's own; no SIGIO is sent here (FIOASYNC).
+      struct stat st;
+      if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
+      if (!S_ISSOCK(st.st_mode) && !S_ISFIFO(st.st_mode)) {
+        ILOG(kMissing, "fcntl cmd %d", cmd);
+        return Sys::fail(d::EINVAL_);
+      }
+      f_owner_ex owner{};
+      if (cmd == 5) {
+        if (fcntl(fd, F_GETOWN_EX, &owner) != 0) return Sys::fail(d::err(errno));
+        const int32_t id = !owner.pid                 ? 0
+                           : owner.type == F_OWNER_PGRP ? -proc::guest_pgid_of_host(owner.pid)
+                                                        : proc::guest_pid_of(owner.pid);
+        return Sys::ok(static_cast<uint64_t>(static_cast<int64_t>(id)));
+      }
+      const int32_t id = static_cast<int32_t>(arg);
+      owner.type = id < 0 ? F_OWNER_PGRP : F_OWNER_PID;
+      if (id) owner.pid = id < 0 ? proc::host_pgid_of_guest(-id) : proc::host_pid_of(id);
+      if (owner.pid < 0) owner = {F_OWNER_PID, 0};  // XNU does not look for the process
+      return host(fcntl(fd, F_SETOWN_EX, &owner));
+    }
     case 59:   // F_ADDSIGS
     case 61:   // F_ADDFILESIGS
     case 97:   // F_ADDFILESIGS_RETURN (dyld: code signature registered; nothing to check)
@@ -4176,6 +4200,29 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (fl < 0) return Sys::fail(d::err(errno));
           if (!on && (fl & O_NONBLOCK) && kevent::is_kqueue(fd)) return Sys::ok();
           return host(fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
+        }
+        case 0x8004667du: {  // FIOASYNC
+          // Taken and not acted on: the host's O_ASYNC would end an owner without a handler,
+          // for which Darwin's SIGIO is nothing. nginx starts no worker where this or F_SETOWN
+          // fails, and does not wait for the signal (its kqueue tells it).
+          int on = 0;
+          if (!copy_in(&on, a[2], sizeof on)) return Sys::fail(d::EFAULT_);
+          if (fcntl(fd, F_GETFD) < 0) return Sys::fail(d::EBADF_);
+          if (on) ILOG(kMissing, "ioctl FIOASYNC fd %d: no SIGIO is sent", fd);
+          return Sys::ok();
+        }
+        case 0x8004667cu: {  // FIOSETOWN, as F_SETOWN
+          int32_t id = 0;
+          if (!copy_in(&id, a[2], sizeof id)) return Sys::fail(d::EFAULT_);
+          const uint64_t args[3] = {a[0], 6, static_cast<uint64_t>(static_cast<int64_t>(id))};
+          return do_fcntl(args);
+        }
+        case 0x4004667bu: {  // FIOGETOWN, as F_GETOWN
+          const uint64_t args[3] = {a[0], 5, 0};
+          Sys r = do_fcntl(args);
+          if (r.err) return r;
+          const int32_t id = static_cast<int32_t>(r.v0);
+          return copy_out(a[2], &id, sizeof id) ? Sys::ok() : Sys::fail(d::EFAULT_);
         }
         case 0x4004667fu: {  // FIONREAD
           int avail = 0;
