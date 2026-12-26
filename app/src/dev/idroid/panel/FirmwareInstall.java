@@ -164,13 +164,10 @@ final class FirmwareInstall {
             AndroidFolder.stop(device);
             GuestFiles.cancelAppCryptexBackfill(root);
             if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
+            // Before the rename, so that no moment has a root, the images and nothing to say so.
+            if (local == null) cleanupMarker(context).createNewFile();
             if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
-            if (local == null) for (String member : device.members) {
-                File image = FirmwareDownload.file(context, member);
-                if (image.getName().equals(device.deviceTree())) continue;
-                image.delete();
-                new File(image.getPath() + ".key").delete();
-            }
+            finishCleanup(context);
             status.done = total();
             status.phase = Phase.DONE;
             Log.i(TAG, "firmware installed");
@@ -195,6 +192,36 @@ final class FirmwareInstall {
             // fails: free it, or the guide's storage check counts it against the retry.
             if (status.phase != Phase.DONE) deleteTree(staging);
         }
+    }
+
+    /** Beside the images from just before their root is in place until they are deleted. */
+    private static File cleanupMarker(Context c) {
+        return new File(FirmwareDownload.dir(c), "installed");
+    }
+
+    /** Whether images are left to delete. Only means that where the root is in place (Kernel.hasFirmware). */
+    static boolean cleanupPending(Context c) {
+        return cleanupMarker(c).exists();
+    }
+
+    /**
+     * Deletes the images of the root in place, all but the device tree. Kernel.boot runs it
+     * again if the app ended first.
+     */
+    static void finishCleanup(Context c) {
+        if (!cleanupPending(c)) return;
+        Device device = Device.current(c);
+        boolean gone = true;
+        for (String member : device.members) {
+            File image = FirmwareDownload.file(c, member);
+            if (image.getName().equals(device.deviceTree())) continue;
+            for (File f : new File[] {image, new File(image.getPath() + ".key")}) {
+                if (f.delete() || !f.exists()) continue;
+                Log.w(TAG, "cannot delete " + f);
+                gone = false;
+            }
+        }
+        if (gone) cleanupMarker(c).delete();
     }
 
     private String integrityError(Device device, String error) {
