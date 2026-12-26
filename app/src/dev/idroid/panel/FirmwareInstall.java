@@ -121,6 +121,9 @@ final class FirmwareInstall {
                     "-device", device.model))
                     .directory(home)
                     .redirectError(new File(home, "fwprep.log"));
+            // fwprep would delete the images before the root is in place: an app ended there would
+            // have neither, and download them again. They go below, once it is.
+            b.command().add("-keep");
             if (fd != null) {
                 try { Os.lseek(fd.getFileDescriptor(), 0, OsConstants.SEEK_SET); }
                 catch (android.system.ErrnoException e) { throw new IOException("Select a local, seekable IPSW file", e); }
@@ -162,6 +165,12 @@ final class FirmwareInstall {
             GuestFiles.cancelAppCryptexBackfill(root);
             if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
             if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
+            if (local == null) for (String member : device.members) {
+                File image = FirmwareDownload.file(context, member);
+                if (image.getName().equals(device.deviceTree())) continue;
+                image.delete();
+                new File(image.getPath() + ".key").delete();
+            }
             status.done = total();
             status.phase = Phase.DONE;
             Log.i(TAG, "firmware installed");
