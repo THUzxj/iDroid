@@ -2405,25 +2405,52 @@ Sys psynch_cvsignal(const uint64_t* a) {
 // mutex's handoffs are counted (a drop that comes before its waiter is not lost): a
 // waiter takes one and returns, and libpthread then takes the lock or, if another
 // thread got it first (firstfit), waits again.
+//
+// A mutex is here while it has a waiter or a handoff nobody took, as XNU keeps its queue: a
+// process can wait on any number of mutexes in its life (objects with a lock of their own),
+// and an error is no answer for libpthread, which aborts on one from mutexdrop and asks again
+// for ever on one from mutexwait. An entry nobody uses goes to its bucket's spare ones and is
+// never freed, so a late wake of its futex finds memory and at worst makes a waiter of another
+// mutex look again.
 struct MutexGrant {
-  std::atomic<uint64_t> addr{0};
+  MutexGrant* next = nullptr;
+  uint64_t addr = 0;
+  uint32_t waiters = 0;
   std::atomic<uint32_t> grants{0};
 };
-constexpr int kMutexSlots = 4096;
-MutexGrant g_mutex_grants[kMutexSlots];
+struct MutexBucket {
+  Lock lock;
+  MutexGrant* used = nullptr;
+  MutexGrant* spare = nullptr;
+};
+constexpr int kMutexBuckets = 256;
+MutexBucket g_mutex_grants[kMutexBuckets];
 
-MutexGrant* mutex_slot(uint64_t m) {
-  uint32_t h = static_cast<uint32_t>((m >> 3) * 2654435761u) % kMutexSlots;
-  for (int i = 0; i < kMutexSlots; ++i) {
-    MutexGrant& g = g_mutex_grants[(h + i) % kMutexSlots];
-    uint64_t cur = g.addr.load();
-    if (cur == m) return &g;
-    if (cur == 0) {
-      uint64_t zero = 0;
-      if (g.addr.compare_exchange_strong(zero, m) || zero == m) return &g;
-    }
-  }
-  return nullptr;
+MutexBucket& mutex_bucket(uint64_t m) {
+  return g_mutex_grants[static_cast<uint32_t>((m >> 3) * 2654435761u) >> 24];  // the top bits, of 256: all of m counts
+}
+
+// The mutex's entry, made if it has none. The caller holds the bucket's lock. Null: no memory.
+MutexGrant* mutex_grant(MutexBucket& b, uint64_t m) {
+  for (MutexGrant* g = b.used; g; g = g->next)
+    if (g->addr == m) return g;
+  MutexGrant* g = b.spare;
+  if (g) b.spare = g->next;
+  else if (!(g = new (std::nothrow) MutexGrant)) return nullptr;
+  g->addr = m;
+  g->next = b.used;
+  b.used = g;
+  return g;
+}
+
+// Puts an entry nobody waits at and with no handoff kept among the spare ones.
+void mutex_release(MutexBucket& b, MutexGrant* g) {
+  if (g->waiters || g->grants.load()) return;
+  MutexGrant** at = &b.used;
+  while (*at != g) at = &(*at)->next;
+  *at = g->next;
+  g->next = b.spare;
+  b.spare = g;
 }
 
 // psynch read-write locks. libpthread keeps the lock's L/S/U sequence words and comes here
@@ -2935,10 +2962,9 @@ void reset_sync_after_fork() {
   new (&g_ulock_overflow_lock) Lock();
   g_ulock_overflow_total.store(0, std::memory_order_relaxed);
   for (auto& w : g_ulock_overflow) w = {0, 0};
-  for (auto& g : g_mutex_grants) {
-    g.addr.store(0);
-    g.grants.store(0);
-  }
+  // The other threads are gone, and with them what they waited for; an entry one of them had
+  // half linked is left alone.
+  for (auto& b : g_mutex_grants) new (&b) MutexBucket();
   for (auto& q : g_rw_queues) q = RwQueue{};
   new (&g_rw_lock) Lock();
 }
@@ -3010,25 +3036,52 @@ void close_exec_pipes() {
 namespace {
 
 Sys psynch_mutexwait(uint64_t m) {
-  MutexGrant* g = mutex_slot(m);
-  if (!g) return Sys::fail(d::ENOMEM_);
-  while (true) {
-    if (thread_ending()) return Sys::fail(d::EINTR_);
-    uint32_t v = g->grants.load();
-    if (v > 0) {
-      if (g->grants.compare_exchange_weak(v, v - 1)) return Sys::ok(0);
-      continue;
+  MutexBucket& b = mutex_bucket(m);
+  MutexGrant* g;
+  Sys r = Sys::ok(0);
+  bool pass_on = false;
+  {
+    Hold hold(b.lock);
+    g = mutex_grant(b, m);
+    if (!g) return Sys::fail(d::ENOMEM_);
+    ++g->waiters;
+    while (true) {
+      if (thread_ending()) {  // takes nothing; the wake it may have had is another waiter's
+        r = Sys::fail(d::EINTR_);
+        pass_on = g->grants.load() && g->waiters > 1;
+        break;
+      }
+      if (g->grants.load()) {
+        g->grants.fetch_sub(1);
+        break;
+      }
+      b.lock.unlock();
+      {
+        threads::BlockingGuard bg;
+        syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+      }
+      b.lock.lock();
     }
-    threads::BlockingGuard bg;
-    syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+    --g->waiters;
+    mutex_release(b, g);
   }
+  if (pass_on) syscall(SYS_futex, &g->grants, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+  return r;
 }
 
 Sys psynch_mutexdrop(uint64_t m) {
-  MutexGrant* g = mutex_slot(m);
-  if (!g) return Sys::fail(d::ENOMEM_);
-  g->grants.fetch_add(1);
-  syscall(SYS_futex, &g->grants, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+  MutexBucket& b = mutex_bucket(m);
+  MutexGrant* g;
+  bool wake;
+  {
+    Hold hold(b.lock);
+    g = mutex_grant(b, m);
+    if (!g) return Sys::fail(d::ENOMEM_);
+    g->grants.fetch_add(1);
+    wake = g->waiters != 0;
+  }
+  // Not under the lock, which the woken waiter takes first. The entry is never freed.
+  if (wake) syscall(SYS_futex, &g->grants, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
   return Sys::ok(0);
 }
 
