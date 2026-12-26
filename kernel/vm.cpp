@@ -862,8 +862,14 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
 bool write_held(uint64_t addr) {
   if (addr < g_held_lo.load() || addr >= g_held_hi.load()) return false;
   while (g_holding.load() == 1) shm::wait_raw(&g_holding, 1, 100 * 1000000ll);
-  // One taken while the range was held; a fault there long after it is another matter.
-  return monotonic_ns() - g_released_ns.load() < 2 * 1000000000ll;
+  // One taken while the range was held; a fault there long after it is another matter. A thread
+  // has one such fault at most: the next was taken since, and is the guest's own, or a CoW copy's
+  // where the address is used again.
+  const int64_t released = g_released_ns.load();
+  static thread_local int64_t retried = 0;
+  if (retried == released || monotonic_ns() - released >= 2 * 1000000000ll) return false;
+  retried = released;
+  return true;
 }
 
 namespace {
